@@ -6,6 +6,7 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import { ToolContext } from "./registry";
 import { vibeError } from "../../../src/core/errors";
+import { redact } from "../../../src/core/redaction";
 
 /** get_workspace_info：工程结构 + 模板版本（stm32-vibe.meta.json 可选）。 */
 export async function getWorkspaceInfo(
@@ -97,9 +98,15 @@ export async function getBuildLogs(
         seen.add(full);
         try {
           const content = await fs.promises.readFile(full, "utf8");
-          const lines = content.split(/\r?\n/).slice(0, Math.max(0, maxLines - logs.length));
-          logs.push(`--- ${path.relative(root, full)} (${lines.length} lines) ---`);
-          logs.push(...lines.slice(-Math.min(lines.length, maxLines - logs.length)));
+          // 预算：头部行占 1 行，正文最多 remaining-1 行（-0 陷阱防御：remaining=0 → 0 行，
+          // 此 bug 此前表现为 slice(-0) 返回全量）
+          const remaining = Math.max(0, maxLines - logs.length);
+          const all = content.split(/\r?\n/);
+          const bodyCount = Math.max(0, remaining - 1);
+          const body = bodyCount === 0 ? [] : all.slice(-bodyCount); // -0 与 0 同义，必须显式短路
+          logs.push(`--- ${path.relative(root, full)} (${bodyCount} of ${all.length} lines) ---`);
+          // 脱敏（审计：getBuildLogs 此前返回原始 .log 内容，.log 可含密钥/token）
+          logs.push(...body.map((l) => redact(l)));
         } catch {
           // 跳过不可读日志
         }

@@ -140,15 +140,30 @@ export class FlashController {
   }
 }
 
-/** 磁盘镜像核验器：读文件 + SHA-256（工作区根为基准的绝对路径由调用方解析）。 */
+/** 磁盘镜像核验器：读文件 + SHA-256（工作区根为基准的绝对路径由调用方解析）。workspaceRoot 可选：提供时在 verify 内强制路径边界（审计修复）。 */
 export function createDiskImageVerifier(
   resolvePath: (filePath: string) => string,
+  workspaceRoot?: string,
 ): ImageVerifier {
   return {
     async verify(filePath: string) {
       const fs = await import("node:fs");
       const { createHash } = await import("node:crypto");
       const abs = resolvePath(filePath);
+      // 审计（路径边界）：仅 path.resolve 不足——"../../evil.bin" 解析到工作区外。
+      // 提供 workspaceRoot 时 verify 内强制边界（realpath 边界，与扩展其余边界一致）：
+      // 工作区为唯一允许的根，../ 与 symlink 逃逸均被拒。
+      if (workspaceRoot) {
+        const { isPathAllowed } = await import("../security/pathBoundary");
+        if (!(await isPathAllowed(workspaceRoot, abs))) {
+          throw vibeError(
+            "INVALID_ARGUMENT",
+            `Image path '${filePath}' resolves outside workspace boundary ("${workspaceRoot}")`,
+            "flash.validate.imagePath",
+            { filePath, resolved: abs, workspaceRoot },
+          );
+        }
+      }
       const buf = await fs.promises.readFile(abs);
       return { size: buf.length, sha256: createHash("sha256").update(buf).digest("hex") };
     },

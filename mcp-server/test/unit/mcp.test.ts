@@ -35,10 +35,10 @@ function fakeRun(responses: Record<string, unknown>) {
 }
 
 describe("tool registry", () => {
-  it("13 个工具全部注册含 schema 与描述", () => {
+  it("14 个工具全部注册含 schema 与描述（含 file.applyPatch，审计修复）", () => {
     const ctx = makeCtx(os.tmpdir());
     const defs = registerTools({ registerTool: () => {} } as any, ctx);
-    expect(defs.size).toBe(13);
+    expect(defs.size).toBe(14);
     for (const d of defs.values()) {
       expect(d.description.length).toBeGreaterThan(10);
       expect(typeof d.handler).toBe("function");
@@ -118,6 +118,28 @@ describe("get_build_logs", () => {
     expect(empty.logs[0]).toContain("no .log files");
     fs.rmSync(tmp2, { recursive: true, force: true });
   });
+
+  it("审计：日志行经脱敏（密钥不外发）", async () => {
+    fs.writeFileSync(
+      path.join(tmp, "build", "x.log"),
+      "cc: Authorization: Bearer sk-abcdefghijklmnop123456\ncc: ok\n",
+    );
+    const out = (await dispatch("get_build_logs", {}, makeCtx(tmp))) as any;
+    const text = out.logs.join("\n");
+    expect(text).not.toContain("sk-abcdefghijklmnop123456");
+    expect(text).toContain("[REDACTED");
+    expect(text).toContain("cc: ok");
+  });
+
+  it("审计：行预算精确（remaining=0 时不再 slice(-0) 全量返回）", async () => {
+    const lines = Array.from({ length: 30 }, (_, i) => `line ${i}`);
+    fs.writeFileSync(path.join(tmp, "build", "x.log"), lines.join("\n"));
+    // 5 行预算：头部 1 行 + 正文至多 4 行 → 总计 ≤5，且取尾部（最新）
+    const out = (await dispatch("get_build_logs", { maxLines: 5 }, makeCtx(tmp))) as any;
+    expect(out.logs.length).toBeLessThanOrEqual(5);
+    expect(out.logs.join(" ")).toContain("line 29");
+    expect(out.logs.join(" ")).not.toContain("line 0");
+  });
 });
 
 describe("build_project", () => {
@@ -172,6 +194,53 @@ describe("build_project", () => {
   });
 });
 
+describe("run_agent_loop", () => {
+  it("默认 preview-only：未授权副作用时不写盘", async () => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "vibe-agent-"));
+    fs.writeFileSync(path.join(tmp, "main.c"), "int main(void){return 0;}\n");
+    const out = (await dispatch("run_agent_loop", {
+      patches: [{ filePath: "main.c", newContent: "int main(void){return 1;}\n" }],
+    }, makeCtx(tmp))) as any;
+    expect(out.patchCount).toBe(1);
+    expect(out.previews).toHaveLength(1);
+    expect(fs.readFileSync(path.join(tmp, "main.c"), "utf8")).toContain("return 0");
+    fs.rmSync(tmp, { recursive: true, force: true });
+  });
+
+  it("审计 #19：autoRollback + build 失败 → 已应用补丁自动回滚", async () => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "vibe-agent-"));
+    fs.writeFileSync(path.join(tmp, "CMakeLists.txt"), "project(x)\n");
+    fs.writeFileSync(path.join(tmp, "main.c"), "int main(void){return 0;}\n");
+    const out = (await dispatch("run_agent_loop", {
+      autoRollback: true,
+      patches: [{ filePath: "main.c", newContent: "int main(void){return 1;}\n" }],
+    }, makeCtx(tmp, {
+      allowSideEffects: true,
+      run: fakeRun({
+        "cmake --preset Debug": { stdout: "configured" },
+        "cmake --build --preset Debug": { fail: true, stderr: "error: boom" },
+      }),
+    }))) as any;
+    expect(out.ok).toBe(false);
+    expect(out.rolledBack).toHaveLength(1);
+    expect(out.rolledBack[0].ok).toBe(true);
+    // 文件已回滚到补丁前内容
+    expect(fs.readFileSync(path.join(tmp, "main.c"), "utf8")).toContain("return 0");
+    expect(fs.readFileSync(path.join(tmp, "main.c"), "utf8")).not.toContain("return 1");
+    fs.rmSync(tmp, { recursive: true, force: true });
+  });
+
+  it("autoRollback 但未授权副作用 → 降级 preview-only", async () => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "vibe-agent-"));
+    const out = (await dispatch("run_agent_loop", {
+      autoRollback: true,
+      patches: [{ filePath: "main.c", newContent: "x\n" }],
+    }, makeCtx(tmp))) as any;
+    expect(out.note).toContain("preview-only");
+    fs.rmSync(tmp, { recursive: true, force: true });
+  });
+});
+
 describe("get_device_info / serial_read", () => {
   it("工具链缺失时 get_device_info 诚实结构化报错", async () => {
     const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "vibe-mcp-"));
@@ -202,6 +271,75 @@ describe("get_device_info / serial_read", () => {
     expect(out.ok).toBe(false);
     expect(typeof out.note).toBe("string");
     expect(out.note.length).toBeGreaterThan(10);
+  });
+});
+
+describe("serial_write port regex parity (audit fix)", () => {
+  it("schema 与处理器共用 SERIAL_PORT_PATTERN：/dev/ttyUSB0 两处一致接受", async () => {
+    const defs = registerTools({ registerTool: () => {} } as any, makeCtx(os.tmpdir()));
+    const serialWrite = defs.get("serial_write")!;
+    // 旧 schema 漏前导斜杠会拒绝 /dev/ttyUSB0——共享常量化后两处一致
+    const portSchema = serialWrite.schema.port as { parse: (v: unknown) => unknown };
+    expect(portSchema.parse("/dev/ttyUSB0")).toBe("/dev/ttyUSB0");
+    expect(portSchema.parse("COM3")).toBe("COM3");
+    expect(() => portSchema.parse("dev/ttyUSB0")).toThrow();
+    // 处理器侧白名单同样接受（与 schema 同源）
+    const { SERIAL_PORT_PATTERN } = await import("../../src/tools/registry");
+    expect(SERIAL_PORT_PATTERN.test("/dev/ttyUSB0")).toBe(true);
+    expect(SERIAL_PORT_PATTERN.test("COM3")).toBe(true);
+    expect(SERIAL_PORT_PATTERN.test("dev/ttyUSB0")).toBe(false); // 无前导斜杠仍拒绝
+    expect(SERIAL_PORT_PATTERN.test("/dev/ttyS0")).toBe(false);
+  });
+});
+
+describe("file.applyPatch tool (audit fix: descriptions claimed it, MCP never registered it)", () => {
+  let tmp: string;
+  beforeEach(() => {
+    tmp = fs.mkdtempSync(path.join(os.tmpdir(), "vibe-applypatch-"));
+  });
+  afterEach(() => fs.rmSync(tmp, { recursive: true, force: true }));
+
+  it("注册在册；授权与 confirm 门控生效", async () => {
+    const defs = registerTools({ registerTool: () => {} } as any, makeCtx(tmp));
+    expect(defs.has("file.applyPatch")).toBe(true);
+
+    // 无副作用授权 → L2 被拒
+    await expect(
+      dispatch("file.applyPatch", { filePath: "a.c", newContent: "x", confirm: true }, makeCtx(tmp)),
+    ).rejects.toMatchObject({ code: "PERMISSION_DENIED" });
+
+    // 授权但未显式确认 → 拒绝（headless elicitation 代偿）
+    await expect(
+      dispatch(
+        "file.applyPatch",
+        { filePath: "a.c", newContent: "x", confirm: false },
+        makeCtx(tmp, { allowSideEffects: true }),
+      ),
+    ).rejects.toMatchObject({ code: "PERMISSION_DENIED" });
+  });
+
+  it("confirm=true + 授权 → 真实写盘（Patch 闭环：备份 + sha 验证）", async () => {
+    fs.writeFileSync(path.join(tmp, "a.c"), "old\n");
+    const out = (await dispatch(
+      "file.applyPatch",
+      { filePath: "a.c", newContent: "new\n", confirm: true },
+      makeCtx(tmp, { allowSideEffects: true }),
+    )) as any;
+    expect(out.ok).toBe(true);
+    expect(out.verified).toBe(true);
+    expect(fs.readFileSync(path.join(tmp, "a.c"), "utf8")).toBe("new\n");
+    // 备份存在（可回滚）
+    expect(fs.readdirSync(tmp).some((f) => f.startsWith("a.c.bak-"))).toBe(true);
+  });
+
+  it("路径越出工作区 → 拒绝", async () => {
+    await expect(
+      dispatch(
+        "file.applyPatch",
+        { filePath: "../evil.c", newContent: "x", confirm: true },
+        makeCtx(tmp, { allowSideEffects: true }),
+      ),
+    ).rejects.toMatchObject({ code: "INVALID_ARGUMENT" });
   });
 });
 

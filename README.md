@@ -25,22 +25,24 @@ STM32-VIBE 负责可靠的嵌入式工程：工程创建、工具链检测、编
 | 06 深度调试 | HardFault 栈帧解析（EXC_RETURN → PSP/MSP/FPU 帧） | 内核完成 |
 | 07 RTOS 可视化 | UART 追踪帧协议（sync/type/task/timestamp/CRC8） | 内核完成 |
 | 08 数据手册驱动 | 寄存器 JSON → .h/.c 驱动生成、页码追溯、不编造 | 内核完成 |
-| 09 工程化 | Vitest（109 测试）、CI（三平台）、VSIX 内容检查 | 完成 |
+| 09 工程化 | Vitest（216 测试 / 20 文件）、CI（三平台）、VSIX 内容检查 | 完成 |
 | 10 配置安全 | 设置 schema、SecretStorage 白名单（L0–L4 授权） | 完成 |
 | 11 可观测性 | 6 OutputChannel、脱敏诊断包导出 | 完成 |
 | 12 国际化 | en/zh-cn 本地化 | 完成 |
 | 13 安全边界 | Diff 闭环、路径边界、认证授权、原子写入 | 完成 |
-| 14 MCP 桥 | stdio Server、12 工具、启动门控 | 完成 + E2E 验证 |
+| 14 MCP 桥 | stdio Server、13 工具、启动门控 | 完成 + E2E 验证 |
 | 15 模板迁移 | templateId@version 迁移路径预览 | 内核完成 |
 | 16 Remote 边界 | Workspace Host / Local Machine 分层声明 | 完成 |
-| Agent 闭环 | 分析→Diff→构建→诊断状态机（确认门） | 内核完成 |
+| Agent 闭环 | 分析→Diff→构建→诊断状态机（确认门；MCP autoRollback：build 失败自动回滚） | 内核完成 |
+
+状态口径（三态）：**Skeleton** = 结构就位未接线；**Kernel** = 内核完成（逻辑可测，无需真机）；**Hardware-verified** = 真实硬件验证通过。上表"完成"= Kernel 完成；真实验收以"已知限制"为准。
 
 ## 开发
 
 ```bash
 npm install
 npm run build     # tsc + esbuild webview bundle
-npm test          # 109 unit tests
+npm test          # 216 unit tests (20 files)
 npm run package   # vsce → stm32-vibe-*.vsix
 ```
 

@@ -17,12 +17,39 @@ interface Envelope {
 }
 
 let seq = 0;
-function rpc<T = unknown>(method: string, payload?: unknown): Promise<T> {
+
+/** 默认超时（毫秒）：审计——此前 rpc 无超时，授权拒绝（host 静默不回包）会让
+ * UI 无限 loading。host 侧 L2+ 拒绝不回响应信封，webview 只能以超时收尾。 */
+const RPC_DEFAULT_TIMEOUT_MS = 30_000;
+
+function rpcTimeoutError(method: string, timeoutMs: number): Error {
+  const e = new Error(
+    `Operation '${method}' timed out after ${timeoutMs}ms (PERMISSION_DENIED — host rejected or did not respond)`,
+  );
+  (e as Error & { code?: string }).code = "PERMISSION_DENIED";
+  return e;
+}
+
+function rpc<T = unknown>(
+  method: string,
+  payload?: unknown,
+  timeoutMs: number = RPC_DEFAULT_TIMEOUT_MS,
+): Promise<T> {
   const id = `web-${++seq}`;
   return new Promise<T>((resolve, reject) => {
+    let settled = false;
+    const timer = setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      window.removeEventListener("message", h);
+      reject(rpcTimeoutError(method, timeoutMs));
+    }, timeoutMs);
     const h = (ev: MessageEvent) => {
       const env = ev.data as Envelope | undefined;
       if (!env || env.id !== id || env.kind !== "response") return;
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
       window.removeEventListener("message", h);
       if (env.err) reject(new Error(env.err.message));
       else resolve(env.payload as T);
@@ -261,6 +288,23 @@ function Serial(): React.ReactElement {
   const read = async () => {
     try { const r = (await rpc("serial.read")) as { bytes: number; hex: string }; setHexData(`${r.bytes} bytes: ${r.hex.slice(0, 200)}`); } catch {}
   };
+  const close = async () => {
+    try {
+      const r = (await rpc("serial.close")) as { ok: boolean; error?: string };
+      setSent(r.ok ? `端口 ${openPortName} 已关闭` : `关闭失败: ${r.error ?? ""}`);
+    } catch (e) { setSent(String(e)); }
+  };
+  // 实时 RX：host 的串口数据事件（审计：此前无订阅，只能手动 Read Buffer）
+  useEffect(() => {
+    const h = (ev: MessageEvent) => {
+      const env = ev.data as Envelope | undefined;
+      if (!env || env.kind !== "event" || env.method !== "serial.data") return;
+      const hex = (env.payload as string | undefined) ?? "";
+      if (hex) setHexData(`RX ${hex.length / 2} bytes: ${hex.slice(0, 2000)}`);
+    };
+    window.addEventListener("message", h);
+    return () => window.removeEventListener("message", h);
+  }, []);
   useEffect(() => { void list(); }, []);
   return (
     <div>
@@ -283,6 +327,7 @@ function Serial(): React.ReactElement {
           <div style={{ marginTop: 4 }}>
             <button style={btnSec} onClick={() => void write()}>Send</button>
             <button style={{ ...btnSec, marginLeft: 6 }} onClick={() => void read()}>Read Buffer</button>
+            <button style={{ ...btnSec, marginLeft: 6 }} onClick={() => void close()}>Close</button>
           </div>
         </div>
       )}
@@ -455,7 +500,7 @@ function BuildPanel(): React.ReactElement {
     setBusy(true);
     setOut(null);
     try {
-      const r = (await rpc("build.run", { preset: "Debug" })) as {
+      const r = (await rpc("build.run", { preset: "Debug" }, 330_000)) as {
         ok: boolean; preset: string; outputTail: string;
       };
       setOut(r);

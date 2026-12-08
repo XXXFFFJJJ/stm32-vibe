@@ -66,12 +66,15 @@ const VERSION_FLAGS: Partial<Record<ToolName, string[]>> = {
 
 /** 检测全部工具；返回 map（缺失的工具不出现在 map 中）。 */
 export async function detectAll(opts: DetectOptions = {}): Promise<Map<ToolName, ToolchainEntry>> {
+  const tools = [...REQUIRED, ...OPTIONAL];
+  // 审计（探测耗时）：串行 × 5s 超时最坏 45s → 并行 allSettled，
+  // 单工具失败不拖垮整体（顺序由结果 map 恢复，与串行语义一致）。
+  const settled = await Promise.allSettled(tools.map((tool) => detectTool(tool, opts)));
   const found = new Map<ToolName, ToolchainEntry>();
-
-  for (const tool of [...REQUIRED, ...OPTIONAL]) {
-    const entry = await detectTool(tool, opts);
-    if (entry) found.set(tool, entry);
-  }
+  tools.forEach((tool, i) => {
+    const r = settled[i]!;
+    if (r.status === "fulfilled" && r.value) found.set(tool, r.value);
+  });
   return found;
 }
 

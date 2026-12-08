@@ -6,6 +6,7 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import { PruneConfig, DEFAULT_PRUNE, SourceAnnotation } from "./contextTypes";
 import { LogEntry } from "../core/logger";
+import { redact } from "../core/redaction";
 import { parseGccDiagnostics } from "../toolchain/problemMatcher";
 
 export async function collectLogContext(
@@ -56,7 +57,8 @@ async function scanLogs(
           out.push({
             channel: "Build",
             level: "info" as const,
-            message: line,
+            // 脱敏（审计：日志外发路径此前跳过 redaction——.log 可能含密钥/token）
+            message: redact(line),
             timestamp: new Date().toISOString(),
           });
           if (out.length >= maxLogs) return;

@@ -3,7 +3,7 @@
  * 此前开关是死代码，开启后仍 PERMISSION_DENIED）。
  * 端口白名单（防注入）：^COM\d+$ 或 /dev/tty.* —— 经 schema 已约束。
  */
-import { ToolContext } from "./registry";
+import { ToolContext, SERIAL_PORT_PATTERN } from "./registry";
 import { vibeError } from "../../../src/core/errors";
 
 export async function serialWriteTool(
@@ -19,8 +19,8 @@ export async function serialWriteTool(
   }
   const port = args.port as string;
   const data = args.data as string;
-  // 端口白名单（防命令注入面扩大）
-  if (!/^(COM\d+|\/dev\/tty(USB|ACM)\d+)$/i.test(port)) {
+  // 端口白名单（防命令注入面扩大；与 registry schema 共用单点 SERIAL_PORT_PATTERN）
+  if (!SERIAL_PORT_PATTERN.test(port)) {
     throw vibeError("INVALID_ARGUMENT", `Invalid port '${port}'`, "serial.write");
   }
   // 写串口（serialport 真实后端；失败诚实结构化）

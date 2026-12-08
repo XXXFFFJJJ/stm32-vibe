@@ -38,18 +38,85 @@ export function generateProject(scaffold: ProjectScaffold): GenerateResult {
   };
 }
 
-/** 生成并把文件写盘（经路径边界校验）。 */
+/** 生成并把文件写盘（经路径边界校验；原子：先 staging 全部成功再落位）。 */
 export async function generateProjectToDisk(
   workspaceRoot: string,
   scaffold: ProjectScaffold,
 ): Promise<GenerateResult> {
   const result = generateProject(scaffold);
   const resolved = path.resolve(workspaceRoot, scaffold.outDir);
+
+  // 审计（原子性）：直接逐文件 writeFile 时中途失败会留下半个工程。
+  // 改为 staging 落盘（临时目录在 resolved 内、随边界校验）→ 全部写成功后
+  // 逐个 rename 落位；任一失败即清理 staging 且不动已落位之外的任何文件。
+  const staging = path.join(resolved, `.staging-${result.correlationId}`);
+  type Target = { staged: string; target: string };
+  const targets: Target[] = [];
+
+  // 边界校验先行（审计：此前 mkdir(resolved) 会在越界 outDir 下先建目录再被拒，
+  // 留下 tmp/escape 空目录）——全部目标过边界后才动任何文件系统状态。
   for (const f of result.files) {
     await assertPathAllowed(workspaceRoot, path.join(resolved, f.relativePath));
-    const target = path.join(resolved, f.relativePath);
-    await fs.promises.mkdir(path.dirname(target), { recursive: true });
-    await fs.promises.writeFile(target, f.content, "utf8");
+  }
+
+  try {
+    await fs.promises.mkdir(staging, { recursive: true });
+    for (const f of result.files) {
+      const target = path.join(resolved, f.relativePath);
+      const staged = path.join(staging, f.relativePath);
+      await fs.promises.mkdir(path.dirname(staged), { recursive: true });
+      await fs.promises.writeFile(staged, f.content, "utf8");
+      targets.push({ staged, target });
+    }
+
+    // 预检（commit 前全量校验，rename 阶段不再有可失败的目录问题）：
+    // 目标父目录全部建好；目标若是目录（rename 必失败）→ 先拒，避免半落位。
+    for (const t of targets) {
+      await fs.promises.mkdir(path.dirname(t.target), { recursive: true });
+      let stats: fs.Stats | undefined;
+      try {
+        stats = await fs.promises.stat(t.target);
+      } catch {
+        stats = undefined;
+      }
+      if (stats && stats.isDirectory()) {
+        throw vibeError(
+          "INVALID_ARGUMENT",
+          `Target '${t.target}' exists as a directory; refusing to overwrite (atomic commit aborted before any placement)`,
+          "project.generate",
+          { target: t.target },
+        );
+      }
+    }
+
+    // commit：逐文件 rename（覆盖前备份既有文件到 staging，失败可回滚）
+    const placed: Target[] = [];
+    try {
+      for (const t of targets) {
+        if (fs.existsSync(t.target)) {
+          await fs.promises.copyFile(t.target, `${t.staged}.bak`);
+        }
+        await fs.promises.rename(t.staged, t.target);
+        placed.push(t);
+      }
+      // commit 成功：staging（含备份）整体清理
+      await fs.promises.rm(staging, { recursive: true, force: true }).catch(() => undefined);
+    } catch (e) {
+      // 回滚：恢复已备份的既有文件，删除本次新建的文件，再清理 staging
+      for (const t of placed) {
+        const bak = `${t.staged}.bak`;
+        if (fs.existsSync(bak)) {
+          await fs.promises.rename(bak, t.target).catch(() => undefined);
+        } else {
+          await fs.promises.unlink(t.target).catch(() => undefined);
+        }
+      }
+      throw e;
+    }
+  } catch (e) {
+    // 失败清理：staging（含备份）整体移除，目标树保持调用前状态
+    await fs.promises.rm(staging, { recursive: true, force: true }).catch(() => undefined);
+    throw e;
   }
   return result;
 }

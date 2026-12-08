@@ -14,6 +14,12 @@ import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { authorize, RiskLevel } from "../../../src/security/authz";
 import { vibeError } from "../../../src/core/errors";
 
+/**
+ * 串口端口白名单正则（registry schema 与 serialWrite 处理器共用单点——
+ * 审计修复：schema 曾漏前导斜杠，dev/ttyUSB0 被 schema 拒绝而处理器接受，两处漂移）。
+ */
+export const SERIAL_PORT_PATTERN = /^(COM\d+|\/dev\/tty(USB|ACM)\d+)$/i;
+
 export interface ToolContext {
   workspace: string;
   allowSideEffects: boolean;
@@ -38,6 +44,7 @@ export function registerTools(server: McpServer, ctx: ToolContext): Map<string, 
     buildProjectTool(),
     ...cubemxTools(),
     agentTool(),
+    filePatchTool(),
   ];
   const map = new Map(defs.map((d) => [d.name, d]));
 
@@ -156,7 +163,7 @@ function sideEffectTools(): ToolDef[] {
       risk: RiskLevel.SERIAL_WRITE,
       description: `向串口发送数据（端口白名单 COM*/ttyUSB*；数据 ≤4KB）。需启动时 STM32_VIBE_ALLOW_SIDE_EFFECTS=1；串口未连接时结构化报错。`,
       schema: {
-        port: z.string().regex(/^(COM\d+|dev\/tty(USB|ACM)\d+)$/i),
+        port: z.string().regex(SERIAL_PORT_PATTERN),
         data: z.string().min(1).max(4096),
       },
       handler: (args, ctx) => import("./serialWrite").then((m) => m.serialWriteTool(args, ctx)),
@@ -183,6 +190,54 @@ function sideEffectTools(): ToolDef[] {
       },
     },
   ];
+}
+
+function filePatchTool(): ToolDef {
+  return {
+    name: "file.applyPatch",
+    risk: RiskLevel.FILE_WRITE,
+    description:
+      "写入工作区内文件（Patch 安全闭环：路径边界 + 备份 .bak-<correlationId> + 原子写 + sha256 验证）。" +
+      "headless 无 UI 弹窗：需启动时 STM32_VIBE_ALLOW_SIDE_EFFECTS=1（L2 文件写授权）且 args.confirm=true 显式确认，" +
+      "可选 expectedOldSha256 防预览后文件被外部修改（sha 不匹配拒绝覆盖）。失败结构化报错。",
+    schema: {
+      filePath: z.string().min(1),
+      newContent: z.string().min(1),
+      confirm: z.boolean(),
+      expectedOldSha256: z.string().optional(),
+    },
+    handler: async (args, ctx) => {
+      const filePath = args.filePath as string;
+      const newContent = args.newContent as string;
+      const confirm = args.confirm as boolean;
+      if (typeof filePath !== "string" || filePath.length === 0) {
+        throw vibeError("INVALID_ARGUMENT", "filePath is required", "file.applyPatch");
+      }
+      if (typeof newContent !== "string" || newContent.length === 0) {
+        throw vibeError("INVALID_ARGUMENT", "newContent is required", "file.applyPatch");
+      }
+      if (confirm !== true) {
+        // headless elicitation：无 UI 弹窗的显式确认代偿（描述同步声明）
+        throw vibeError(
+          "PERMISSION_DENIED",
+          "file.applyPatch requires explicit confirm=true (headless MCP has no UI prompt); see tool description",
+          "file.applyPatch",
+        );
+      }
+      const { applyPatch } = await import("../../../src/security/patch");
+      const correlationId = `mcp-${Date.now().toString(36)}`;
+      const result = await applyPatch(
+        ctx.workspace,
+        { filePath, newContent },
+        correlationId,
+        args.expectedOldSha256 as string | undefined,
+      );
+      return {
+        ...result,
+        note: "written via patch safety loop (backup + atomic write + sha256 verify)",
+      };
+    },
+  };
 }
 
 function buildProjectTool(): ToolDef {
@@ -243,6 +298,8 @@ function agentTool(): ToolDef {
         filePath: z.string().min(1),
         newContent: z.string().min(1),
       })),
+      // 审计 #19：build 失败自动回滚已应用补丁（需启动门授权副作用）
+      autoRollback: z.boolean().optional(),
     },
     handler: (args, ctx) => import("./agent").then((m) => m.runAgentLoopTool(args, ctx)),
   };
@@ -308,7 +365,7 @@ export async function dispatch(
 let cachedDefs: ToolDef[] | undefined;
 async function collectDefs(): Promise<ToolDef[]> {
   if (!cachedDefs) {
-    cachedDefs = [...readOnlyTools(), ...sideEffectTools(), buildProjectTool(), ...cubemxTools(), agentTool()];
+    cachedDefs = [...readOnlyTools(), ...sideEffectTools(), buildProjectTool(), ...cubemxTools(), agentTool(), filePatchTool()];
   }
   return cachedDefs;
 }

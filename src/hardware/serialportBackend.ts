@@ -39,7 +39,12 @@ export class SerialportBackend implements SerialBackend {
 
   async openPort(path: string, baudRate: number): Promise<void> {
     if (this.port) {
-      throw vibeError("INVALID_ARGUMENT", `Port ${path} already open`, "serial.open");
+      if (this.port.isOpen) {
+        throw vibeError("INVALID_ARGUMENT", `Port ${path} already open`, "serial.open");
+      }
+      // 陈旧端口对象（isOpen=false）：设备已断开或上一次 close 未清引用——
+      // 直接丢弃死对象再重开，否则后续 open 永远报 "already open"（审计：恢复路径缺失）
+      this.port = null;
     }
     const { SerialPort } = await import("serialport");
     try {
@@ -54,6 +59,10 @@ export class SerialportBackend implements SerialBackend {
       this.port.on("error", (err) => {
         this.errorHandler?.(err);
         for (const l of this.listeners) l(err);
+      });
+      // 端口被对端/系统关闭（如拔线）→ 清引用，允许再次 open（审计：close 事件未接线）
+      this.port.on("close", () => {
+        if (this.port && !this.port.isOpen) this.port = null;
       });
     } catch (e) {
       this.port = null;

@@ -5,6 +5,7 @@
  */
 import * as fs from "node:fs";
 import * as path from "node:path";
+import { randomBytes } from "node:crypto";
 import * as vscode from "vscode";
 import { createWebviewChannel, WebviewChannel } from "./webview/rpcChannel";
 import { RPC_PROTOCOL_VERSION } from "./core/rpc";
@@ -46,6 +47,11 @@ let EXTENSION_URI: vscode.Uri;
 
 let channel: WebviewChannel | undefined;
 const sessionAuthz = new SessionAuthz();
+/** 串口 RX 桥的取消注册（activate 装配；deactivate 停桥）。 */
+let stopRxData: (() => void) | undefined;
+
+/** RTOS 事件采集单例（审计：doResolve 重建曾导致侧栏/面板数据割裂；一次激活仅一份）。 */
+const traceCollector = new TraceCollector();
 
 /**
  * 通道门级写操作（审查 P0-3）：在分派前完成授权——
@@ -65,7 +71,7 @@ const SILENT_GRANTS = new Map<string, { level: RiskLevel; ttlMs: number }>([
 ]);
 
 /** Webview 通道授权门：每个请求在分派前经 sessionAuthz.check 判定（审查 P0-3）。 */
-async function authorizeWebviewOperation(
+export async function authorizeWebviewOperation(
   operation: string,
   payload?: unknown,
 ): Promise<void> {
@@ -149,16 +155,49 @@ async function confirmWriteOperation(
   }
 }
 
+/**
+ * 串口 RX → webview 事件桥（审计：此前 onData 未接线，webview 只能手动 Read Buffer）。
+ * 聚合节流：按 serialFlushIntervalMs（每次武装时读取当前配置——settings 改动无需重载）
+ * 批量 flush 环形缓冲并以 hex 事件推给 webview；返回取消注册函数。
+ */
+export function startRxBridge(
+  getChannel: () => WebviewChannel | undefined,
+  backend: SerialBackend,
+): () => void {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const emit = () => {
+    const ch = getChannel();
+    if (!ch) return;
+    const buf = backend.readBuffered(64 * 1024);
+    if (buf.length > 0) ch.host.event("serial.data", buf.toString("hex"));
+  };
+  return backend.onData(() => {
+    if (timer) return; // 已武装：窗口内继续涌入的数据在 flush 时一并导出
+    const intervalMs = Math.max(1, VscodeConfig.read().serialFlushIntervalMs);
+    timer = setTimeout(() => {
+      timer = undefined;
+      emit();
+    }, intervalMs);
+  });
+}
+
 // 硬件服务（M1 骨架：serial 为 Mock；flash 驱动为桩，OpenOCD 真实驱动
 // 在 M1 硬件验证通过后接入——在此之前 flash.status 只报告状态，不暴露编程入口）
-// 串口真实后端（serialport）；Electron ABI 不兼容时回退 Mock（诊断可区分）
-// 缓冲行数来自用户配置 serialBufferLines（审查发现 #1：此前被忽略）
-const serialSettings = VscodeConfig.read();
-const serial: SerialBackend = createRealSerial() ?? new MockSerialBackend(undefined, true, serialSettings.serialBufferLines);
+// 串口后端惰性单例：配置（serialBufferLines 等）在首次使用时读取——
+// 模块加载期读取会让"改设置需重载窗口"（审计 #5：settings 改动不生效）
+let serialBackend: SerialBackend | undefined;
+
+/** 获取串口后端单例（首次调用时按当前配置构造；失败回退 Mock）。 */
+function getSerialBackend(): SerialBackend {
+  if (!serialBackend) {
+    serialBackend = createRealSerial() ?? new MockSerialBackend(undefined, true, VscodeConfig.read().serialBufferLines);
+  }
+  return serialBackend;
+}
 
 function createRealSerial(): SerialBackend | null {
   try {
-    const candidate = new SerialportBackend(serialSettings.serialBufferLines);
+    const candidate = new SerialportBackend(VscodeConfig.read().serialBufferLines);
     // 审计 #2：加载延迟到 listPorts——预触发，ABI 失败在 diag 标注（UI 可区分 mock）
     void candidate.listPorts().then(
       () => diag('serial backend: serialport real'),
@@ -174,7 +213,10 @@ const flashDriver: FlashDriver = createCubeProgrammerDriver();
 const flashController = new FlashController(flashDriver, {
   summary: "",
   confirm: async () => false, // 桩期间：任何 flash 调用都走取消（真实确认流 M1 接 UI）
-}, createDiskImageVerifier((p) => path.resolve(vscode.workspace.workspaceFolders?.[0]?.uri.fsPath ?? process.cwd(), p)));
+}, createDiskImageVerifier(
+  (p) => path.resolve(vscode.workspace.workspaceFolders?.[0]?.uri.fsPath ?? process.cwd(), p),
+  vscode.workspace.workspaceFolders?.[0]?.uri.fsPath ?? process.cwd(),
+));
 
 // 可观测性：6 个 OutputChannel（Serial/Build/Flash/MCP/Debug/Audit——总计划 §8.2；审查 #4 修正注释）
 function createChannelSink(context: vscode.ExtensionContext): Record<LogChannel, vscode.OutputChannel> {
@@ -208,6 +250,10 @@ function getLogger(): Logger {
   return logger;
 }
 
+/** 诊断通道：OutputChannel + 全局存储文件双写（文件直读排障用）。
+ * diag.log 轮换上限（审计：此前无限增长）：超限时保留尾部一半后截断。 */
+const DIAG_LOG_MAX_BYTES = 512 * 1024;
+
 /** 诊断通道：OutputChannel + 全局存储文件双写（文件直读排障用）。 */
 let diagChannel: vscode.OutputChannel | undefined;
 function diag(msg: string, context?: vscode.ExtensionContext): void {
@@ -222,10 +268,20 @@ function diag(msg: string, context?: vscode.ExtensionContext): void {
   }
   try {
     if (context?.globalStorageUri) {
-      const fs = require("node:fs");
       const p = context.globalStorageUri.fsPath;
       fs.mkdirSync(p, { recursive: true });
-      fs.appendFileSync(`${p}/diag.log`, stamp + "\n");
+      const logPath = `${p}/diag.log`;
+      // 轮换：超上限时读尾部一半重写（保留最近历史，不静默丢全部）
+      try {
+        const st = fs.statSync(logPath);
+        if (st.size > DIAG_LOG_MAX_BYTES) {
+          const tail = fs.readFileSync(logPath).subarray(Math.floor(st.size / 2));
+          fs.writeFileSync(logPath, tail);
+        }
+      } catch {
+        /* stat/read 失败（如并发首次写入）时跳过轮换，直接追加 */
+      }
+      fs.appendFileSync(logPath, stamp + "\n");
     }
   } catch {
     /* 文件不可用时静默 */
@@ -253,6 +309,10 @@ export function activate(context: vscode.ExtensionContext): void {
     }),
   );
   diag("provider registered for view " + VIEW_ID, capturedContext);
+
+  // 串口 RX → webview 实时数据流（审计：此前 onData 未接线，webview 只能手动 Read Buffer）
+  stopRxData = startRxBridge(() => channel, getSerialBackend());
+  context.subscriptions.push({ dispose: () => stopRxData?.() });
 
   // 工作台面板（可靠入口：WebviewPanel，规避 WebviewView 加载竞态）
   context.subscriptions.push(
@@ -424,8 +484,16 @@ export function activate(context: vscode.ExtensionContext): void {
   }
 }
 
-export function deactivate(): void {
+export async function deactivate(): Promise<void> {
+  // 审计：deactivate 此前只 dispose 通道——串口一直开着，宿主退出时端口未关闭
+  stopRxData?.();
+  try {
+    await getSerialBackend().close();
+  } catch (e) {
+    diag(`deactivate serial close failed: ${e instanceof Error ? e.message : String(e)}`);
+  }
   channel?.dispose();
+  channel = undefined;
 }
 
 /** Webview 视图提供者：创建/复用面板并装配 RPC 通道。 */
@@ -511,7 +579,7 @@ class WorkbenchViewProvider implements vscode.WebviewViewProvider {
     });
 
     ch.webview.register("serial.list", async () => {
-      return { ports: await serial.listPorts() };
+      return { ports: await getSerialBackend().listPorts() };
     });
 
     // 串口打开 + 发送（审计 #11：此前无 RPC 注册——后端能力未接线）
@@ -519,7 +587,7 @@ class WorkbenchViewProvider implements vscode.WebviewViewProvider {
     ch.webview.register("serial.open", async (payload) => {
       const port = (payload as { port: string }).port;
       try {
-        await (serial as unknown as { openPort: (p: string, b: number) => Promise<void> }).openPort(port, 115200);
+        await getSerialBackend().openPort(port, 115200);
         return { ok: true, port };
       } catch (e) {
         const msg = e instanceof Error ? e.message : String(e);
@@ -529,9 +597,20 @@ class WorkbenchViewProvider implements vscode.WebviewViewProvider {
       }
     });
 
+    // 串口关闭（审计：此前 serial.close 未注册——端口只能靠重开/退出清理）
+    ch.webview.register("serial.close", async () => {
+      try {
+        await getSerialBackend().close();
+        return { ok: true };
+      } catch (e) {
+        const msg = e instanceof Error ? e.message : String(e);
+        return { ok: false, error: msg };
+      }
+    });
+
     ch.webview.register("serial.write", async (payload) => {
       const p = payload as { data: string };
-      const w = serial as unknown as { write: (d: Buffer) => Promise<void> };
+      const w = getSerialBackend() as unknown as { write: (d: Buffer) => Promise<void> };
       if (typeof w.write !== "function") {
         return { ok: false, error: "serial port not open (open it first via serial.open)" };
       }
@@ -546,7 +625,7 @@ class WorkbenchViewProvider implements vscode.WebviewViewProvider {
     });
 
     ch.webview.register("serial.read", async () => {
-      const data = serial.readBuffered(4096);
+      const data = getSerialBackend().readBuffered(4096);
       return { bytes: data.length, hex: data.toString("hex") };
     });
 
@@ -587,7 +666,7 @@ class WorkbenchViewProvider implements vscode.WebviewViewProvider {
 
     ch.webview.register("flash.status", async () => {
       const cli = (flashDriver as unknown as { cliPath: string | null }).cliPath;
-      const backend = serial instanceof MockSerialBackend ? "mock" : "serialport";
+      const backend = getSerialBackend() instanceof MockSerialBackend ? "mock" : "serialport";
       // 诚实状态（审计报告 #3）：驱动未探测/未确认/烧录中分级，不统一报 ready
       return {
         cliDetected: cli !== null,
@@ -687,7 +766,7 @@ class WorkbenchViewProvider implements vscode.WebviewViewProvider {
       return {
         available: cli !== null,
         cliPath: cli ?? null,
-        serialBackend: serial instanceof MockSerialBackend ? "mock (serialport unavailable)" : "serialport (real)",
+        serialBackend: getSerialBackend() instanceof MockSerialBackend ? "mock (serialport unavailable)" : "serialport (real)",
       };
     });
 
@@ -736,7 +815,8 @@ class WorkbenchViewProvider implements vscode.WebviewViewProvider {
     });
 
     // RTOS 追踪（模块 07）
-    const traceCollector = new TraceCollector();
+    // RTOS 采集器为 activate 单例（审计：此前每次 doResolve 重建，
+    // 侧栏/面板数据割裂）
     ch.webview.register("rtos.pushEvent", async (payload) => {
       const p = payload as { eventType: string; taskId: number; timestamp: number; data?: number[] };
       traceCollector.push({
@@ -852,10 +932,6 @@ function renderHtml(webview: vscode.Webview, extensionUri: vscode.Uri): string {
 }
 
 function getNonce(): string {
-  let text = "";
-  const possible = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
-  for (let i = 0; i < 32; i++) {
-    text += possible.charAt(Math.floor(Math.random() * possible.length));
-  }
-  return text;
+  // 审计：Math.random 非密码学安全——CSP nonce 必须用 crypto.randomBytes
+  return randomBytes(32).toString("base64url");
 }

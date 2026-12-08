@@ -351,4 +351,4 @@ STM32_VIBE_WORKSPACE=… STM32_VIBE_ALLOW_SIDE_EFFECTS=1 node mcp-server/dist/se
 | 寄存器地址全误报越界 | `1 << 32` 位移溢出 | `2 ** addrBits` |
 
 ### 复活的回归基线
-- 扩展 vitest **152/152**（17 文件）；MCP **17/17**；冒烟 14+4；E2E stdio ✓
+- 扩展 vitest **216/216**（20 文件）；MCP **26/26**；冒烟 14+4；E2E stdio ✓

@@ -50,9 +50,13 @@ const OPERATION_RISK = new Map<string, RiskLevel>([
   ["flash.program", RiskLevel.HW_CONTROL],
   ["serial.write", RiskLevel.SERIAL_WRITE],
   ["flash.verifyReadback", RiskLevel.READ],
-  ["serial.open", RiskLevel.READ],
+  // 打开串口即获得向硬件写入的能力（L3），必须走确认门（审计：此前误注册为 READ，
+  // 导致 GATED_WRITES 的确认分支不可达——打开端口静默通过）
+  ["serial.open", RiskLevel.SERIAL_WRITE],
   ["serial.list", RiskLevel.READ],
   ["serial.read", RiskLevel.READ],
+  // 关闭端口为良性操作（断开本插件持有的连接），不提升级别
+  ["serial.close", RiskLevel.READ],
   ["flash.status", RiskLevel.READ],
   ["hardware.status", RiskLevel.READ],
   ["hardware.cubeprog", RiskLevel.READ],

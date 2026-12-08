@@ -5,7 +5,7 @@
  * 布局约定（审计修复 P1-5）：函数定义一律在 main() 之外（文件作用域），
  * main() 只调用它们——定义塞入 main() 体内会导致重复符号/未定义引用。
  */
-import { ClockTreeConfig } from "./chipMeta";
+import { ClockTreeConfig, F103C8T6_PINS } from "./chipMeta";
 import { PinRequest } from "./conflictCheck";
 import { extractUserCodeRegions } from "./userCode";
 
@@ -34,6 +34,12 @@ function mapFunction(fn: string): PinFunction {
   // I2C 必须开漏（AF_OD）——审计修复：此前 /^(USART|SPI|I2C|TIM|CAN|USB)/ 先命中，
   // 把 af-od 分支吞掉，I2C 落回 AF_PP
   if (/^I2C/i.test(fn)) return "af-od";
+  // 审计修复：输入方向 AF（RX/CTS/MISO）应为浮空输入 GPIO_MODE_INPUT，
+  // 而非 AF_PP（F103 RX/CTS 脚由 AFIO 输出数据寄存器直连，不推挽）。
+  // 须先于 AF 分支命中（否则 USART1_RX 落回 AF_PP）。
+  if (/(?:USART|UART|SPI|TIM|CAN)/.test(fn) && /_RX$|_CTS$|_MISO$|_IN$/.test(fn)) {
+    return "gpio-in";
+  }
   if (/^(USART|SPI|TIM|CAN|USB)/.test(fn)) return "af";
   if (/^(USART|SPI|TIM).*_OD/.test(fn)) return "af-od";
   if (/^(ADC|DAC)/.test(fn)) return "analog";
@@ -49,13 +55,11 @@ const GPIO_CFG: Record<PinFunction, { mode: string; pull: string; speed: string 
   "analog": { mode: "GPIO_MODE_ANALOG", pull: "GPIO_NOPULL", speed: "GPIO_SPEED_FREQ_LOW" },
 };
 
-/** 外设初始化函数体：时钟使能 + HAL_xxx_Init。 */
+/** 外设初始化函数体：时钟使能 + HAL_xxx_Init（句柄已在文件作用域声明）。 */
 function peripheralInit(periph: string, handle: string, instance: string): string[] {
   const type = peripheralHandleType(periph);
   const lines = [
     `    __HAL_RCC_${instance}_CLK_ENABLE();`,
-    `    ${type}_HandleTypeDef ${handle};`,
-    "",
   ];
   if (periph === "USART" || periph === "UART") {
     lines.push(
@@ -143,6 +147,27 @@ export function generateInitCode(
   lines.push(`#include "stm32f1xx_hal.h"`);
   lines.push("");
 
+  // ---- 配置外设的 HAL_xxx_Init（文件作用域定义，审计修复：此前缺失）----
+  const instances: string[] = [];
+  const handleOf = new Map<string, string>();
+  for (const req of requests) {
+    const inst = parsePeripheral(req.function);
+    if (inst && !handleOf.has(inst)) {
+      const base = inst.replace(/\d$/, "");
+      const handleBase = base === "USART" || base === "UART" ? "uart" : base.toLowerCase();
+      handleOf.set(inst, `h${handleBase}${inst.slice(base.length)}`);
+      instances.push(inst);
+    }
+  }
+
+  // ---- 外设句柄：文件作用域 static 全局（审计修复：此前函数内局部，return 即失效）----
+  for (const inst of instances) {
+    const handle = handleOf.get(inst)!;
+    const type = peripheralHandleType(inst.replace(/\d$/, ""));
+    lines.push(`static ${type}_HandleTypeDef ${handle};`);
+  }
+  if (instances.length > 0) lines.push("");
+
   // ---- SystemClock_Config（文件作用域定义，main() 只调用）----
   lines.push("void SystemClock_Config(void)");
   lines.push("{");
@@ -178,13 +203,40 @@ export function generateInitCode(
     return f === "af" || f === "af-od";
   });
 
+  // ---- AFIO remap（审计修复：PB8/PB9 I2C1/CAN、PB3/PB4 TIM 此前只放行不输出）----
+  // 去重宏列表（同一 remap 可能来自多个请求）。
+  const remapMacros = new Set<string>();
+  let jtagRelease = false;
+  for (const req of requests) {
+    const pin = F103C8T6_PINS.find((p) => p.port === req.port && p.pin === req.pin);
+    const macro = pin?.remap?.[req.function];
+    if (macro) remapMacros.add(macro);
+    if (pin?.jtagDisable) jtagRelease = true;
+  }
+
   lines.push("void MX_GPIO_Init(void)");
   lines.push("{");
   lines.push("    GPIO_InitTypeDef GPIO_InitStruct = {0};");
   lines.push("");
-  if (afUsed) {
+  if (afUsed || remapMacros.size > 0) {
     // AF 重映射需要 AFIO 时钟（审计修复：此前缺失）
     lines.push("    __HAL_RCC_AFIO_CLK_ENABLE();");
+  }
+  if (jtagRelease) {
+    // JTAG 释放：PB3/PB4 经 remap 用作 TIM 时 NJTRST/JTDO 需释放（SWD 不受影响）。
+    // GPIO_PinAFConfig(…, GPIO_AF_OUTPUT_PP) 写 AFIO->MAPR SWJ_CFG（stm32f1xx_hal_gpio_ex.h）；
+    // 若 TIM2_CH2 亦被请求，__HAL_AFIO_REMAP_TIM2_PARTIAL1 在下方 remap 宏区输出。
+    lines.push(
+      "    // Release JTAG pins (PA15/PB3/PB4) for remap; SWD (PA13/PA14) is unaffected",
+    );
+    lines.push("    GPIO_PinAFConfig(GPIOA, GPIO_PIN_SOURCE15, GPIO_AF_OUTPUT_PP);");
+    lines.push("    GPIO_PinAFConfig(GPIOB, GPIO_PIN_SOURCE3, GPIO_AF_OUTPUT_PP);");
+    lines.push("    GPIO_PinAFConfig(GPIOB, GPIO_PIN_SOURCE4, GPIO_AF_OUTPUT_PP);");
+  }
+  if (remapMacros.size > 0) {
+    for (const macro of remapMacros) {
+      lines.push(`    ${macro};`);
+    }
   }
 
   for (const [port, reqs] of portMap) {
@@ -203,18 +255,7 @@ export function generateInitCode(
   lines.push("}");
   lines.push("");
 
-  // ---- 配置外设的 HAL_xxx_Init（文件作用域定义，审计修复：此前缺失）----
-  const instances: string[] = [];
-  const handleOf = new Map<string, string>();
-  for (const req of requests) {
-    const inst = parsePeripheral(req.function);
-    if (inst && !handleOf.has(inst)) {
-      const base = inst.replace(/\d$/, "");
-      const handleBase = base === "USART" || base === "UART" ? "uart" : base.toLowerCase();
-      handleOf.set(inst, `h${handleBase}${inst.slice(base.length)}`);
-      instances.push(inst);
-    }
-  }
+  // ---- 配置外设的 HAL_xxx_Init（文件作用域定义）----
   for (const inst of instances) {
     const handle = handleOf.get(inst)!;
     lines.push(`void MX_${inst}_Init(void)`);
@@ -263,14 +304,16 @@ ${calls}
       const primary = regions.find((r) => r.id === "0");
       const extras = regions.filter((r) => r.id !== "0");
       if (primary) {
+        // 审计修复：函数式替换——用户内容含 $&/$'/$$ 不会被展开成替换模式
+        // （字符串替换会把这些序列解释为特殊捕获，导致 main.c 内容损坏）。
         finalC = finalC.replace(
           /\/\* USER CODE BEGIN 0 \*\/[\s\S]*?\/\* USER CODE END 0 \*\//,
-          primary.content,
+          () => primary.content,
         );
       }
       if (extras.length > 0) {
         const block = extras.map((r) => r.content).join("\n");
-        finalC = finalC.replace(/(\n    while \(1\) \{)/, `\n${block}\n$1`);
+        finalC = finalC.replace(/(\n    while \(1\) \{)/, (_match, whileLine: string) => `\n${block}\n${whileLine}`);
       }
     }
   }

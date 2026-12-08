@@ -18,8 +18,10 @@ export interface HardFaultContext {
 /** 从 EXC_RETURN 解析栈帧上下文。Cortex-M3/M4：bit[2]=1 → PSP，=0 → MSP。 */
 export function parseHardFaultContext(excReturn: number, frameWords: number[]): HardFaultContext {
   const usingPSP = (excReturn & 0x04) !== 0;
-  // ARM 规范：EXC_RETURN[4]=0 → FPU 帧存在（扩展帧）；=1 → 基本帧（无 FPU）
-  const hasFPU = (excReturn & 0x10) === 0;
+  // 审计（M3 误判修复）：EXC_RETURN[4] 推断 FPU 对 M3 恒错——F103 的
+  // 0xFFFFFFF1（bit4=1）会被误判为"有 FPU 帧"。目标芯片 STM32F103C8T6 为
+  // Cortex-M3，无 FPU → 硬编码 false（预留 chip 参数在真接入 M4/M7 时启用）。
+  const hasFPU = false;
 
   if (frameWords.length < 8) {
     return {

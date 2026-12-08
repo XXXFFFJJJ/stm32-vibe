@@ -63,14 +63,22 @@ export function checkConflicts(
       continue;
     }
 
-    // 4) AF 功能是否在该引脚上可用
-    const afMatch = Object.values(pin.af).includes(req.function);
-    if (!afMatch) {
+    // 4) 功能是否在该引脚上可用：AF 表 或 ADC 模拟通道（审计修复：analog 字段此前未被消费）
+    const analogMatch = pin.analog !== undefined && pin.analog === req.function;
+    if (!Object.values(pin.af).includes(req.function) && !analogMatch) {
       errors.push({
         request: req,
-        message: `Function '${req.function}' not available on ${key}; available: ${Object.values(pin.af).join(", ")}`,
+        message: `Function '${req.function}' not available on ${key}; available: ${Object.values(pin.af).join(", ")}${pin.analog ? `, analog: ${pin.analog}` : ""}`,
       });
       continue;
+    }
+
+    // 5) remap 参与：功能命中 remap 表 → 提示需 AFIO 重映射（codegen 据此输出）
+    if (pin.remap?.[req.function]) {
+      warnings.push({
+        request: req,
+        message: `${key}: '${req.function}' requires AFIO remap (${pin.remap[req.function]}); included in generated code`,
+      });
     }
   }
 
@@ -197,14 +205,56 @@ export const pinConflictRule: ConflictRule = {
         });
         continue;
       }
-      if (!Object.values(pin.af).includes(req.function)) {
+      const analogOk = pin.analog !== undefined && pin.analog === req.function;
+      if (!Object.values(pin.af).includes(req.function) && !analogOk) {
         out.push({
           ruleId: "PF001",
           severity: "error",
           title: `${req.function} unavailable on ${key}`,
-          detail: `available: ${Object.values(pin.af).join(", ")}`,
+          detail: `available: ${Object.values(pin.af).join(", ")}${pin.analog ? `, analog: ${pin.analog}` : ""}`,
           evidence: { pin: key, requested: req.function },
           remediation: "pick an AF available on this pin",
+        });
+      }
+    }
+    return out;
+  },
+};
+
+/** PF003：AFIO remap 参与——remap 功能合法，但生成代码需输出 __HAL_AFIO_REMAP_*（信息级）。 */
+export const afioRemapRule: ConflictRule = {
+  id: "PF003",
+  name: "AFIO remap",
+  description: "命中 remap 的 AF 功能（I2C1/CAN on PB8/PB9、TIM2/TIM3 on PB3/PB4）在生成代码中配套重映射宏",
+  appliesTo: (ctx) => {
+    const usesRemap = ctx.requests.some((r) =>
+      ctx.pins.find((p) => p.port === r.port && p.pin === r.pin)?.remap?.[r.function]);
+    return usesRemap
+      ? { runnable: true }
+      : { runnable: false, reason: "no AFIO remap functions requested" };
+  },
+  check: (ctx) => {
+    const out: Finding[] = [];
+    for (const req of ctx.requests) {
+      const pin = ctx.pins.find((p) => p.port === req.port && p.pin === req.pin);
+      const macro = pin?.remap?.[req.function];
+      if (!macro) continue;
+      out.push({
+        ruleId: "PF003",
+        severity: "info",
+        title: `${req.port}${req.pin}: '${req.function}' needs AFIO remap`,
+        detail: `${macro} will be emitted in generated init code`,
+        evidence: { pin: `${req.port}${req.pin}`, requested: req.function, remap: macro },
+        remediation: "no action; remap macro included in generated init code",
+      });
+      if (pin?.jtagDisable) {
+        out.push({
+          ruleId: "PF003",
+          severity: "info",
+          title: `${req.port}${req.pin}: JTAG release required with '${req.function}'`,
+          detail: "PA15/PB3/PB4 routed to GPIO (__HAL_AFIO_REMAP_TIM2_PARTIAL1/_TIM3_PARTIAL release SWJ pins)",
+          evidence: { pin: `${req.port}${req.pin}`, requested: req.function },
+          remediation: "generated code disables JTAG to free the remap pins (SWD unaffected)",
         });
       }
     }
@@ -245,7 +295,7 @@ export const apb1ClockRule: ConflictRule = {
 };
 
 /** 内置规则集（可插拔扩展）。 */
-export const DEFAULT_CONFLICT_RULES: ConflictRule[] = [pinConflictRule, apb1ClockRule];
+export const DEFAULT_CONFLICT_RULES: ConflictRule[] = [pinConflictRule, apb1ClockRule, afioRemapRule];
 
 /** 规则化入口（新 API；checkConflicts 保持原形状向后兼容）。 */
 export function checkConflictsRules(

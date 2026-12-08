@@ -21,6 +21,14 @@ export interface PinInfo {
   dedicated?: string;
   /** 模拟通道（ADC 输入；非 AF，单独记录）。 */
   analog?: string;
+  /**
+   * AFIO 重映射（AF 功能 → HAL 重映射宏）。冲突检查提示一并需要 remap，
+   * 代码生成据此输出 __HAL_AFIO_REMAP_*（RM0008 Table 16/17 + stm32f1xx_hal_gpio_ex.h）。
+   * 键为用户功能名，值为需输出的宏调用。
+   */
+  remap?: Record<string, string>;
+  /** 使用 remap 功能时需同时释放 JTAG（PA15/PB3/PB4 → GPIO）。 */
+  jtagDisable?: boolean;
   /** 数字 IO。 */
   gpio: boolean;
 }
@@ -75,10 +83,18 @@ function gpioPin(
   extraAf: Record<number, string> = {},
   analog?: string,
   dedicated?: string,
+  remap?: Record<string, string>,
+  /** 使用 remap 功能时需同时释放 JTAG（PA15/PB3/PB4 → GPIO）。 */
+  jtagDisable?: boolean,
 ): PinInfo {
   // AF0 恒为 GPIO（数字 IO）；专用功能（调试口/唤醒/晶振）记录在 dedicated，
   // 不作为用户可分配的 AF 功能。
-  return { port, pin, af: { 0: "GPIO", ...extraAf }, dedicated, analog, gpio: true };
+  return { port, pin, af: { 0: "GPIO", ...extraAf }, dedicated, analog, remap, jtagDisable, gpio: true };
+}
+
+/** 使用 remap 功能时是否需释放 JTAG（PB3/PB4；PA15 已不在用户可分配面）。 */
+export function requiresJtagRelease(func: string): boolean {
+  return /^(TIM2_CH2|TIM3_CH1)$/.test(func);
 }
 
 export const F103C8T6_PINS: PinInfo[] = [
@@ -105,14 +121,30 @@ export const F103C8T6_PINS: PinInfo[] = [
   // PB6=I2C1_SCL、PB7=I2C1_SDA 为 F1 默认（AFIO remap 后为 PB8/PB9）；旧表缺失。
   gpioPin("B", 0, { 1: "TIM3_CH3", 2: "EVENTOUT" }, "ADC12_IN8"),
   gpioPin("B", 1, { 1: "TIM3_CH4", 2: "EVENTOUT" }, "ADC12_IN9"),
-  gpioPin("B", 2, { 1: "TIM2_CH4", 2: "EVENTOUT" }),
-  gpioPin("B", 3, { 1: "TIM2_CH2", 2: "EVENTOUT" }),
-  gpioPin("B", 4, { 2: "TIM3_CH1", 3: "EVENTOUT" }),
-  gpioPin("B", 5, { 2: "TIM3_CH2", 3: "EVENTOUT" }, "ADC12_IN13"),
+  // PB2 在 RM0008 上无 TIM2_CH4（AF1/TIM2 仅 PA0-3/PA15/PB3）→ 只保留 EVENTOUT。
+  gpioPin("B", 2, { 2: "EVENTOUT" }),
+  // PB3=TIM2_CH2、PB4=TIM3_CH1 为 remap 功能：需 __HAL_AFIO_REMAP_* 且
+  // 释放 JTAG（PA15/PB3/PB4 路由到 GPIO）——real CubeMX 同等处理。
+  gpioPin("B", 3, { 1: "TIM2_CH2", 2: "EVENTOUT" }, undefined, undefined, {
+    TIM2_CH2: "__HAL_AFIO_REMAP_TIM2_PARTIAL1()",
+  }, true),
+  gpioPin("B", 4, { 2: "TIM3_CH1", 3: "EVENTOUT" }, undefined, undefined, {
+    TIM3_CH1: "__HAL_AFIO_REMAP_TIM3_PARTIAL()",
+  }, true),
+  // PB5/PB7 在 LQFP48 上无 ADC 通道（IN13=PC3、IN7=PA7 均不在此两脚）；
+  // 48 脚封装的 ADC 脚仅 PA0-7、PB0/PB1——analog 字段不在此两脚声明。
+  gpioPin("B", 5, { 2: "TIM3_CH2", 3: "EVENTOUT" }),
   gpioPin("B", 6, { 1: "TIM4_CH1", 2: "EVENTOUT", 4: "I2C1_SCL" }),
-  gpioPin("B", 7, { 1: "TIM4_CH2", 2: "EVENTOUT", 4: "I2C1_SDA" }, "ADC12_IN7"),
-  gpioPin("B", 8, { 2: "TIM4_CH3", 4: "I2C1_SCL", 9: "CAN_RX" }),
-  gpioPin("B", 9, { 2: "TIM4_CH4", 4: "I2C1_SDA", 9: "CAN_TX" }),
+  gpioPin("B", 7, { 1: "TIM4_CH2", 2: "EVENTOUT", 4: "I2C1_SDA" }),
+  // PB8/PB9 的 I2C1/CAN 均为 remap 功能（A2/ remap 到 PB8/PB9）。
+  gpioPin("B", 8, { 2: "TIM4_CH3", 4: "I2C1_SCL", 9: "CAN_RX" }, undefined, undefined, {
+    I2C1_SCL: "__HAL_AFIO_REMAP_I2C1_ENABLE()",
+    CAN_RX: "__HAL_AFIO_REMAP_CAN_1()",
+  }),
+  gpioPin("B", 9, { 2: "TIM4_CH4", 4: "I2C1_SDA", 9: "CAN_TX" }, undefined, undefined, {
+    I2C1_SDA: "__HAL_AFIO_REMAP_I2C1_ENABLE()",
+    CAN_TX: "__HAL_AFIO_REMAP_CAN_1()",
+  }),
   gpioPin("B", 10, { 1: "TIM2_CH3", 2: "EVENTOUT", 4: "USART3_TX" }),
   gpioPin("B", 11, { 1: "TIM2_CH4", 2: "EVENTOUT", 4: "USART3_RX" }),
   gpioPin("B", 12, { 2: "EVENTOUT" }),
