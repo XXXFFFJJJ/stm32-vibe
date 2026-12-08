@@ -4,7 +4,9 @@
  * - webview → host：面板消息路由到 RpcEndpoint（分派已注册处理器）
  * 双方各持一个 Rpc 实例；Envelope 即消息体，无额外序列化层。
  */
-import * as vscode from "vscode";
+// 仅类型引用 vscode：模块本身零运行时依赖（vscode.Webview 只在签名出现），
+// 便于纯结构单测（审查 P0-3：通道必须有可测试的授权路径）。
+import type * as vscode from "vscode";
 import {
   RpcClient,
   RpcEndpoint,
@@ -25,9 +27,12 @@ export interface WebviewChannel {
 export interface WebviewChannelOptions {
   /**
    * 授权判定（威胁 T1：webview 通道同样受 L0–L4 约束）。
+   * 必须在分派前完成（审查 P0-3）：实现负责授予级别（如 UI 确认后
+   * sessionAuthz.grant），未授权方法一律拒绝——不回错误信封（避免信息泄漏）。
+   * payload 供需要展示变更内容的确认（如补丁 diff）。
    * 未提供时仅做协议校验（供纯结构测试）。
    */
-  authorize?: (operation: string) => void;
+  authorize?: (operation: string, payload?: unknown) => void | Promise<void>;
 }
 
 export function createWebviewChannel(
@@ -44,11 +49,12 @@ export function createWebviewChannel(
   // 注意：webview 端点其实也应能发送事件回 host，但第一版 host 是唯一服务方，
   // webview 的事件通过 kind:"event" 的信封由 routeInbound 记录/忽略。
 
-  const routeInbound = (env: unknown): boolean | Promise<boolean> => {
+  const routeInbound = async (env: unknown): Promise<boolean> => {
     if (!isTrustedEnvelope(env)) return false;
     if (env.kind === "request" && opts.authorize) {
       try {
-        opts.authorize(env.method ?? "");
+        // 授权必须在分派前完成（审查 P0-3）：未注册/未授权的操作一律拒绝
+        await opts.authorize(env.method ?? "", env.payload);
       } catch {
         return false; // 授权失败：不回错误信封（避免信息泄漏给 webview）
       }

@@ -69,6 +69,9 @@ describe("authz", () => {
     expect(getRiskLevel("serial_write")).toBe(RiskLevel.SERIAL_WRITE);
     expect(getRiskLevel("flash_firmware")).toBe(RiskLevel.HW_CONTROL);
     expect(getRiskLevel("debug_control")).toBe(RiskLevel.HW_CONTROL);
+    // webview 通道注册的方法必须在注册表（否则门级 check 一律拒绝）
+    expect(getRiskLevel("build.run")).toBe(RiskLevel.BUILD);
+    expect(getRiskLevel("file.applyPatch")).toBe(RiskLevel.FILE_WRITE);
   });
 
   it("未注册操作被拒绝（fail-closed）", () => {

@@ -3,7 +3,12 @@
  * 编排：需求分析 → 多文件生成 → Diff → 构建 → 诊断 → 修复 → 测试。
  * 所有文件变更经 Diff 确认；构建与测试结果真实；烧录另行确认。
  */
-import { PatchOperation, applyPatch, previewPatch } from "../security/patch";
+import {
+  PatchOperation,
+  applyPatch,
+  previewPatch,
+  renderUnifiedDiff,
+} from "../security/patch";
 import { PatchResult } from "../security/patch";
 
 export interface AgentStep {
@@ -57,7 +62,14 @@ export async function runAgentLoop(
     steps[1]!.status = "running";
     steps[1]!.result = { patch: i + 1, of: patches.length };
     const preview = await previewPatch(workspaceRoot, patches[i]!);
-    const previewText = `--- ${preview.filePath} ---\n+${preview.stats.added} -${preview.stats.removed}`;
+    // 每个补丁独立 correlation（审查 P0-2）：同一文件多次补丁互不覆盖备份，
+    // 可各自独立回滚到自己的前置状态。
+    const patchCorrelationId = `${correlationId}-${i + 1}`;
+    // 确认文案含真实 diff 内容（审查 P0-3），而非仅文件名与行数统计
+    const previewText = `--- ${preview.filePath} ---\n${renderUnifiedDiff(
+      preview.oldContent,
+      preview.newContent,
+    )}`;
     if (opts.confirm) {
       const confirmed = await opts.confirm(previewText);
       if (!confirmed) {
@@ -69,8 +81,14 @@ export async function runAgentLoop(
     }
     steps[1]!.status = "done";
     steps[2]!.status = "running";
-    steps[2]!.result = { preview: preview.stats };
-    const result: PatchResult = await applyPatch(workspaceRoot, patches[i]!, correlationId);
+    steps[2]!.result = { preview: preview.stats, correlationId: patchCorrelationId };
+    // 携带预览时的 oldSha256：apply 前校验文件未被外部修改（审查 P0-2）
+    const result: PatchResult = await applyPatch(
+      workspaceRoot,
+      patches[i]!,
+      patchCorrelationId,
+      preview.oldSha256,
+    );
     steps[2]!.result = result;
     if (!result.ok) {
       steps[2]!.status = "failed";

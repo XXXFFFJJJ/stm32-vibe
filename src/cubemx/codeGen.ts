@@ -1,25 +1,136 @@
 /**
  * CubeMX 代码生成（模块 05，USER CODE 区域保护）。
  * 生成 main.c 中的外设初始化代码，保留 USER CODE BEGIN/END 区域。
+ *
+ * 布局约定（审计修复 P1-5）：函数定义一律在 main() 之外（文件作用域），
+ * main() 只调用它们——定义塞入 main() 体内会导致重复符号/未定义引用。
  */
 import { ClockTreeConfig } from "./chipMeta";
 import { PinRequest } from "./conflictCheck";
+import { extractUserCodeRegions } from "./userCode";
 
 export interface GenerateCodeResult {
   mainC: string;
   stm32f1xx_hal_conf_markers: boolean;
 }
 
+/** 从功能名解析外设实例（"TIM2_CH1" → "TIM2"；"I2C_SCL_OD" → "I2C1"）。 */
+function parsePeripheral(functionName: string): string | null {
+  const m = functionName.match(/^((?:USART|UART|SPI|I2C|TIM|CAN)\d?)/i);
+  if (!m) return null;
+  let base = m[1]!.toUpperCase();
+  if (!/\d$/.test(base)) base += "1";
+  return base;
+}
+
+/** 外设句柄类型名（UART 统一映射到 stm32f1xx_hal_uart.h 的 UART_HandleTypeDef）。 */
+function peripheralHandleType(periph: string): string {
+  return periph === "USART" || periph === "UART" ? "UART" : periph;
+}
+
+/** 功能 → GPIO 模式映射（OPTIMIZATION_PLAN #3：不再一刀切 AF_PP）。 */
+type PinFunction = "gpio-out" | "gpio-in" | "af" | "af-od" | "analog";
+function mapFunction(fn: string): PinFunction {
+  // I2C 必须开漏（AF_OD）——审计修复：此前 /^(USART|SPI|I2C|TIM|CAN|USB)/ 先命中，
+  // 把 af-od 分支吞掉，I2C 落回 AF_PP
+  if (/^I2C/i.test(fn)) return "af-od";
+  if (/^(USART|SPI|TIM|CAN|USB)/.test(fn)) return "af";
+  if (/^(USART|SPI|TIM).*_OD/.test(fn)) return "af-od";
+  if (/^(ADC|DAC)/.test(fn)) return "analog";
+  if (/(RX|CTS|RTS|IN)/i.test(fn) && !/TX/.test(fn)) return "gpio-in";
+  return "gpio-out";
+}
+
+const GPIO_CFG: Record<PinFunction, { mode: string; pull: string; speed: string }> = {
+  "gpio-out": { mode: "GPIO_MODE_OUTPUT_PP", pull: "GPIO_NOPULL", speed: "GPIO_SPEED_FREQ_HIGH" },
+  "gpio-in": { mode: "GPIO_MODE_INPUT", pull: "GPIO_NOPULL", speed: "GPIO_SPEED_FREQ_HIGH" },
+  "af": { mode: "GPIO_MODE_AF_PP", pull: "GPIO_NOPULL", speed: "GPIO_SPEED_FREQ_HIGH" },
+  "af-od": { mode: "GPIO_MODE_AF_OD", pull: "GPIO_NOPULL", speed: "GPIO_SPEED_FREQ_HIGH" },
+  "analog": { mode: "GPIO_MODE_ANALOG", pull: "GPIO_NOPULL", speed: "GPIO_SPEED_FREQ_LOW" },
+};
+
+/** 外设初始化函数体：时钟使能 + HAL_xxx_Init。 */
+function peripheralInit(periph: string, handle: string, instance: string): string[] {
+  const type = peripheralHandleType(periph);
+  const lines = [
+    `    __HAL_RCC_${instance}_CLK_ENABLE();`,
+    `    ${type}_HandleTypeDef ${handle};`,
+    "",
+  ];
+  if (periph === "USART" || periph === "UART") {
+    lines.push(
+      `    ${handle}.Instance = ${instance};`,
+      `    ${handle}.Init.BaudRate = 115200;`,
+      `    ${handle}.Init.WordLength = UART_WORDLENGTH_8B;`,
+      `    ${handle}.Init.StopBits = UART_STOPBITS_1;`,
+      `    ${handle}.Init.Parity = UART_PARITY_NONE;`,
+      `    ${handle}.Init.Mode = UART_MODE_TX_RX;`,
+      `    ${handle}.Init.HwFlowCtl = UART_HWCONTROL_NONE;`,
+      `    ${handle}.Init.OverSampling = UART_OVERSAMPLING_16;`,
+    );
+  } else if (periph === "SPI") {
+    lines.push(
+      `    ${handle}.Instance = ${instance};`,
+      `    ${handle}.Init.Mode = SPI_MODE_MASTER;`,
+      `    ${handle}.Init.Direction = SPI_DIRECTION_2LINES;`,
+      `    ${handle}.Init.DataSize = SPI_DATASIZE_8BIT;`,
+      `    ${handle}.Init.CLKPolarity = SPI_POLARITY_LOW;`,
+      `    ${handle}.Init.CLKPhase = SPI_PHASE_1EDGE;`,
+      `    ${handle}.Init.NSS = SPI_NSS_SOFT;`,
+      `    ${handle}.Init.BaudRatePrescaler = SPI_BAUDRATEPRESCALER_16;`,
+      `    ${handle}.Init.FirstBit = SPI_FIRSTBIT_MSB;`,
+    );
+  } else if (periph === "I2C") {
+    lines.push(
+      `    ${handle}.Instance = ${instance};`,
+      `    ${handle}.Init.ClockSpeed = 100000;`,
+      `    ${handle}.Init.DutyCycle = I2C_DUTYCYCLE_2;`,
+      `    ${handle}.Init.OwnAddress1 = 0;`,
+      `    ${handle}.Init.AddressingMode = I2C_ADDRESSINGMODE_7BIT;`,
+      `    ${handle}.Init.DualAddressMode = I2C_DUALADDRESS_DISABLE;`,
+      `    ${handle}.Init.OwnAddress2 = 0;`,
+      `    ${handle}.Init.GeneralCallMode = I2C_GENERALCALL_DISABLE;`,
+      `    ${handle}.Init.NoStretchMode = I2C_NOSTRETCH_DISABLE;`,
+    );
+  } else if (periph === "TIM") {
+    lines.push(
+      `    ${handle}.Instance = ${instance};`,
+      `    ${handle}.Init.Prescaler = 7199;`,
+      `    ${handle}.Init.CounterMode = TIM_COUNTERMODE_UP;`,
+      `    ${handle}.Init.Period = 65535;`,
+    );
+  } else if (periph === "CAN") {
+    lines.push(
+      `    ${handle}.Instance = ${instance};`,
+      `    ${handle}.Init.Prescaler = 16;`,
+      `    ${handle}.Init.Mode = CAN_MODE_NORMAL;`,
+      `    ${handle}.Init.SJW = CAN_SJW_1TQ;`,
+      `    ${handle}.Init.BS1 = CAN_BS1_6tq;`,
+      `    ${handle}.Init.BS2 = CAN_BS2_8tq;`,
+      `    ${handle}.Init.TTCM = DISABLE;`,
+      `    ${handle}.Init.ABOM = DISABLE;`,
+      `    ${handle}.Init.AWUM = DISABLE;`,
+      `    ${handle}.Init.NART = DISABLE;`,
+      `    ${handle}.Init.RFLM = DISABLE;`,
+      `    ${handle}.Init.TXFP = DISABLE;`,
+    );
+  }
+  lines.push(`    HAL_${type}_Init(&${handle});`);
+  return lines;
+}
+
 export function generateInitCode(
   requests: PinRequest[],
   clock: ClockTreeConfig,
   projectName: string,
+  existingMainC?: string,
 ): GenerateCodeResult {
   // 安全审计 🔴：生成前校验每个请求（防 C 源码注入——即使 schema 已白名单）
   for (const req of requests) validatePinRequest(req);
   if (!/^[A-Za-z0-9_-]+$/.test(projectName)) {
     throw new Error(`Invalid project name '${projectName}'`);
   }
+
   const lines: string[] = [];
 
   lines.push(`/* STM32-VIBE Mini-CubeMX generated init code`);
@@ -29,28 +140,32 @@ export function generateInitCode(
   lines.push(` * Source: RM0008 Rev 10`);
   lines.push(` */`);
   lines.push("");
+  lines.push(`#include "stm32f1xx_hal.h"`);
+  lines.push("");
+
+  // ---- SystemClock_Config（文件作用域定义，main() 只调用）----
   lines.push("void SystemClock_Config(void)");
   lines.push("{");
   lines.push("    RCC_OscInitTypeDef RCC_OscInitStruct = {0};");
   lines.push("    RCC_ClkInitTypeDef RCC_ClkInitStruct = {0};");
   lines.push("");
   lines.push("    RCC_OscInitStruct.OscillatorType = RCC_OSCILLATORTYPE_HSE;");
-  lines.push(`    RCC_OscInitStruct.HSEState = RCC_HSE_ON;`);
-  lines.push(`    RCC_OscInitStruct.PLL.PLLState = RCC_PLL_ON;`);
-  lines.push(`    RCC_OscInitStruct.PLL.PLLSource = RCC_PLLSOURCE_HSE;`);
+  lines.push("    RCC_OscInitStruct.HSEState = RCC_HSE_ON;");
+  lines.push("    RCC_OscInitStruct.PLL.PLLState = RCC_PLL_ON;");
+  lines.push("    RCC_OscInitStruct.PLL.PLLSource = RCC_PLLSOURCE_HSE;");
   lines.push(`    RCC_OscInitStruct.PLL.PLLMUL = RCC_PLL_MUL${clock.pllMul};`);
   lines.push("    HAL_RCC_OscConfig(&RCC_OscInitStruct);");
   lines.push("");
   lines.push("    RCC_ClkInitStruct.ClockType = RCC_CLOCKTYPE_HCLK | RCC_CLOCKTYPE_SYSCLK | RCC_CLOCKTYPE_PCLK1 | RCC_CLOCKTYPE_PCLK2;");
   lines.push("    RCC_ClkInitStruct.SYSCLKSource = RCC_SYSCLKSOURCE_PLLCLK;");
-  lines.push(`    RCC_ClkInitStruct.AHBCLKDivider = RCC_SYSCLK_DIV1;`);
+  lines.push("    RCC_ClkInitStruct.AHBCLKDivider = RCC_SYSCLK_DIV1;");
   lines.push(`    RCC_ClkInitStruct.APB1CLKDivider = RCC_HCLK_DIV${clock.apb1Div};`);
   lines.push(`    RCC_ClkInitStruct.APB2CLKDivider = RCC_HCLK_DIV${clock.apb2Div};`);
   lines.push("    HAL_RCC_ClockConfig(&RCC_ClkInitStruct, FLASH_LATENCY_2);");
   lines.push("}");
   lines.push("");
 
-  // GPIO init
+  // ---- GPIO init（文件作用域定义）----
   const portMap = new Map<string, PinRequest[]>();
   for (const req of requests) {
     const arr = portMap.get(req.port) ?? [];
@@ -58,33 +173,25 @@ export function generateInitCode(
     portMap.set(req.port, arr);
   }
 
+  const afUsed = requests.some((r) => {
+    const f = mapFunction(r.function);
+    return f === "af" || f === "af-od";
+  });
+
   lines.push("void MX_GPIO_Init(void)");
   lines.push("{");
   lines.push("    GPIO_InitTypeDef GPIO_InitStruct = {0};");
   lines.push("");
+  if (afUsed) {
+    // AF 重映射需要 AFIO 时钟（审计修复：此前缺失）
+    lines.push("    __HAL_RCC_AFIO_CLK_ENABLE();");
+  }
 
   for (const [port, reqs] of portMap) {
     lines.push(`    /* ${port} init (${reqs.map((r) => r.function).join(", ")}) */`);
     lines.push(`    __HAL_RCC_GPIO${port}_CLK_ENABLE();`);
-    // 功能 → 配置映射（采纳 OPTIMIZATION_PLAN #3：不再一刀切 AF_PP）
-    type PinFunction = "gpio-out" | "gpio-in" | "af" | "af-od" | "analog";
-    const mapFunction = (fn: string): PinFunction => {
-      if (/^(USART|SPI|I2C|TIM|CAN|USB)/.test(fn)) return "af";
-      if (/^(USART|SPI|I2C|TIM).*_OD/.test(fn)) return "af-od";
-      if (/^(ADC|DAC)/.test(fn)) return "analog";
-      if (/(RX|CTS|RTS|IN)/i.test(fn) && !/TX/.test(fn)) return "gpio-in";
-      return "gpio-out";
-    };
-    const gpioCfg: Record<PinFunction, { mode: string; pull: string; speed: string }> = {
-      "gpio-out": { mode: "GPIO_MODE_OUTPUT_PP", pull: "GPIO_NOPULL", speed: "GPIO_SPEED_FREQ_HIGH" },
-      "gpio-in": { mode: "GPIO_MODE_INPUT", pull: "GPIO_NOPULL", speed: "GPIO_SPEED_FREQ_HIGH" },
-      "af": { mode: "GPIO_MODE_AF_PP", pull: "GPIO_NOPULL", speed: "GPIO_SPEED_FREQ_HIGH" },
-      "af-od": { mode: "GPIO_MODE_AF_OD", pull: "GPIO_NOPULL", speed: "GPIO_SPEED_FREQ_HIGH" },
-      "analog": { mode: "GPIO_MODE_ANALOG", pull: "GPIO_NOPULL", speed: "GPIO_SPEED_FREQ_LOW" },
-    };
-
     for (const req of reqs) {
-      const cfg = gpioCfg[mapFunction(req.function)];
+      const cfg = GPIO_CFG[mapFunction(req.function)];
       lines.push(`    GPIO_InitStruct.Pin = GPIO_PIN_${req.pin};`);
       lines.push(`    GPIO_InitStruct.Mode = ${cfg.mode};`);
       lines.push(`    GPIO_InitStruct.Pull = ${cfg.pull};`);
@@ -93,33 +200,82 @@ export function generateInitCode(
     }
     lines.push("");
   }
-
   lines.push("}");
   lines.push("");
-  lines.push("/* USER CODE BEGIN 0 */");
-  lines.push("/* USER CODE END 0 */");
 
-  const mainC = `/** ${projectName} — STM32-VIBE CubeMX generated entry */
-#include "stm32f1xx_hal.h"
+  // ---- 配置外设的 HAL_xxx_Init（文件作用域定义，审计修复：此前缺失）----
+  const instances: string[] = [];
+  const handleOf = new Map<string, string>();
+  for (const req of requests) {
+    const inst = parsePeripheral(req.function);
+    if (inst && !handleOf.has(inst)) {
+      const base = inst.replace(/\d$/, "");
+      const handleBase = base === "USART" || base === "UART" ? "uart" : base.toLowerCase();
+      handleOf.set(inst, `h${handleBase}${inst.slice(base.length)}`);
+      instances.push(inst);
+    }
+  }
+  for (const inst of instances) {
+    const handle = handleOf.get(inst)!;
+    lines.push(`void MX_${inst}_Init(void)`);
+    lines.push("{");
+    lines.push(...peripheralInit(inst.replace(/\d$/, ""), handle, inst));
+    lines.push("}");
+    lines.push("");
+  }
 
-void SystemClock_Config(void);
-void MX_GPIO_Init(void);
+  // ---- main()：只调用，不定义 ----
+  const dialect = [
+    "void SystemClock_Config(void);",
+    ...instances.map((i) => `void MX_${i}_Init(void);`),
+    "void MX_GPIO_Init(void);",
+  ].join("\n");
+
+  const calls = [
+    "    HAL_Init();",
+    "    SystemClock_Config();",
+    ...instances.map((i) => `    MX_${i}_Init();`),
+    "    MX_GPIO_Init();",
+    "",
+    "    /* USER CODE BEGIN 0 */",
+    "    /* USER CODE END 0 */",
+    "",
+    "    while (1) {",
+    "        HAL_Delay(500);",
+    "    }",
+  ].join("\n");
+
+  const mainC = `${lines.join("\n")}
+
+${dialect}
 
 int main(void)
 {
-    HAL_Init();
-    SystemClock_Config();
-    MX_GPIO_Init();
-
-${lines.join("\n")}
-
-    while (1) {
-        HAL_Delay(500);
-    }
+${calls}
 }
 `;
 
-  return { mainC, stm32f1xx_hal_conf_markers: true };
+  // ---- USER CODE 区保护：重复生成时保留已有区域（审计修复）----
+  let finalC = mainC;
+  if (existingMainC) {
+    const regions = extractUserCodeRegions(existingMainC);
+    if (regions.length > 0) {
+      const primary = regions.find((r) => r.id === "0");
+      const extras = regions.filter((r) => r.id !== "0");
+      if (primary) {
+        finalC = finalC.replace(
+          /\/\* USER CODE BEGIN 0 \*\/[\s\S]*?\/\* USER CODE END 0 \*\//,
+          primary.content,
+        );
+      }
+      if (extras.length > 0) {
+        const block = extras.map((r) => r.content).join("\n");
+        finalC = finalC.replace(/(\n    while \(1\) \{)/, `\n${block}\n$1`);
+      }
+    }
+  }
+
+  return { mainC: finalC, stm32f1xx_hal_conf_markers: true };
 }
 
 /**

@@ -1,0 +1,34 @@
+project: stm32-vibe
+
+splitter:
+  provider: anthropic
+  model: claude-sonnet-4-5
+  api_key_env: ANTHROPIC_API_KEY
+
+max_agents: 4
+worktree_dir: .swarm
+branch_prefix: swarm/
+
+auto_merge: false
+merge_strategy: sequential
+on_conflict: ask
+on_done: notify
+
+default_agent: claudecode
+
+agents:
+  architect: claudecode
+  coder: claudecode
+  tester: codex
+  reviewer: codex
+
+agent_config:
+  claudecode:
+    model: claude-sonnet-4-5
+    extra_flags: []
+
+  codex:
+    model: o4-mini
+    extra_flags:
+      - --approval-mode
+      - auto-edit

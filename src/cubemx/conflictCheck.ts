@@ -2,7 +2,7 @@
  * 引脚/AF/时钟冲突检查（模块 05）。
  * 检查：引脚重复分配、AF 与外设不兼容、外设时钟未使能、频率约束。
  */
-import { PinInfo, ClockTreeConfig } from "./chipMeta";
+import { PinInfo, ClockTreeConfig, PROTECTED_PINS } from "./chipMeta";
 
 export interface PinRequest {
   port: string;
@@ -17,6 +17,14 @@ export interface ConflictReport {
   ok: boolean;
   errors: { request: PinRequest; message: string }[];
   warnings: { request: PinRequest; message: string }[];
+}
+
+/** 受保护引脚（调试口/晶振）不可分配外设功能（GPIO 语义分配除外）。 */
+function protectedPinKey(req: PinRequest): string | null {
+  for (const key of [`${req.port}${req.pin}`, `P${req.port}${req.pin}`]) {
+    if (Object.prototype.hasOwnProperty.call(PROTECTED_PINS, key)) return key;
+  }
+  return null;
 }
 
 export function checkConflicts(
@@ -37,14 +45,25 @@ export function checkConflicts(
     }
     used.add(key);
 
-    // 2) 引脚是否存在
+    // 2) 受保护引脚：调试口（PA13/PA14）拒绝外设功能（GPIO 语义除外）；
+    //    晶振脚（PH0/PH1）非 GPIO，任何请求均拒绝。
+    const protKey = protectedPinKey(req);
+    if (protKey && (req.function !== "GPIO" || /^PH/.test(protKey))) {
+      errors.push({
+        request: req,
+        message: `Pin ${protKey} is protected (${PROTECTED_PINS[protKey]}); peripheral assignment rejected`,
+      });
+      continue;
+    }
+
+    // 3) 引脚是否存在
     const pin = pins.find((p) => p.port === req.port && p.pin === req.pin);
     if (!pin) {
       errors.push({ request: req, message: `Pin ${key} does not exist on STM32F103C8T6` });
       continue;
     }
 
-    // 3) AF 功能是否在该引脚上可用
+    // 4) AF 功能是否在该引脚上可用
     const afMatch = Object.values(pin.af).includes(req.function);
     if (!afMatch) {
       errors.push({
@@ -135,7 +154,7 @@ export function runConflictRules(rules: ConflictRule[], ctx: ConflictCheckContex
 export const pinConflictRule: ConflictRule = {
   id: "PF001",
   name: "Pin conflict",
-  description: "两个不同信号分配到同一物理引脚，或引脚/AF 不存在",
+  description: "重复分配；受保护引脚（PA13/PA14/PH0/PH1）分配外设；引脚/AF 不存在",
   appliesTo: () => ({ runnable: true }),
   check: (ctx) => {
     const out: Finding[] = [];
@@ -154,6 +173,18 @@ export const pinConflictRule: ConflictRule = {
         continue;
       }
       used.add(key);
+      const protKey = protectedPinKey(req);
+      if (protKey && (req.function !== "GPIO" || /^PH/.test(protKey))) {
+        out.push({
+          ruleId: "PF001",
+          severity: "error",
+          title: `${protKey} is protected`,
+          detail: `${PROTECTED_PINS[protKey]}; requested: ${req.function}`,
+          evidence: { pin: protKey, request: req },
+          remediation: "debug port / crystal pins cannot host peripherals",
+        });
+        continue;
+      }
       const pin = ctx.pins.find((p) => p.port === req.port && p.pin === req.pin);
       if (!pin) {
         out.push({

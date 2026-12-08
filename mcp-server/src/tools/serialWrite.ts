@@ -20,7 +20,7 @@ export async function serialWriteTool(
   const port = args.port as string;
   const data = args.data as string;
   // 端口白名单（防命令注入面扩大）
-  if (!/^(COM\d+|dev\/tty(USB|ACM)\d+)$/i.test(port)) {
+  if (!/^(COM\d+|\/dev\/tty(USB|ACM)\d+)$/i.test(port)) {
     throw vibeError("INVALID_ARGUMENT", `Invalid port '${port}'`, "serial.write");
   }
   // 写串口（serialport 真实后端；失败诚实结构化）

@@ -265,12 +265,13 @@ describe("RingBuffer drain — partial retention + byteSize sync (review fix)", 
     const rb = new RingBuffer({ maxLines: 100, maxBytes: 100 });
     rb.push(Buffer.from("aaaa".repeat(30) + "\n")); // 121B 行
     rb.push(Buffer.from("half-line-no-newline")); // partial 13B
-    const first = rb.drain(50); // 只取到首行，partial 留
-    expect(first.length).toBe(121);
-    // 再推一行 → partial 拼接
+    // 审计修复后：最新行超限时 drain 截取 50B，余量保留（不静默丢数据）
+    const first = rb.drain(50);
+    expect(first.length).toBe(50);
+    // 再推一行 → partial 拼接（行余量 + half-line + rest 合成新行）
     rb.push(Buffer.from("rest\n"));
     const second = rb.drain(1024);
-    expect(second.toString()).toBe("half-line-no-newlinestrest\n".slice(0, -0) || second.toString()).toContain("half-line");
+    expect(second.toString()).toContain("half-line");
     expect(rb.bufferedLines).toBe(0);
   });
 
@@ -282,6 +283,34 @@ describe("RingBuffer drain — partial retention + byteSize sync (review fix)", 
     rb.push(Buffer.from("three\n"));
     const all = rb.drain(1024);
     expect(all.toString()).toBe("three\n");
+  });
+});
+
+describe("RingBuffer — audit fixes (partial cap / clear / newest-line drain)", () => {
+  it("无换行长流：partial 被封顶，drain 不超限（内存有界）", () => {
+    const rb = new RingBuffer({ maxLines: 100, maxBytes: 64 });
+    rb.push(Buffer.alloc(10 * 1024 * 1024, 0x61));
+    rb.push(Buffer.alloc(10 * 1024 * 1024, 0x62));
+    expect(rb.drain(64).length).toBe(64);
+    rb.push(Buffer.alloc(10 * 1024 * 1024, 0x63));
+    expect(rb.drain(64).length).toBe(64);
+  });
+
+  it("clear() 清零 byteSize：清空后可正常工作（无陈旧统计）", () => {
+    const rb = new RingBuffer({ maxLines: 100, maxBytes: 16 });
+    rb.push(Buffer.from("aaaaaaaaaaaaaaaa\n")); // 17B 行 → 淘汰压力
+    rb.clear();
+    expect(rb.drain(1024).length).toBe(0);
+    expect(rb.bufferedLines).toBe(0);
+    rb.push(Buffer.from("fresh\ndata\n"));
+    expect(rb.drain(1024).toString()).toBe("fresh\ndata\n");
+  });
+
+  it("最新行单独超限：drain 只取 maxBytes，余量下次仍可读（不丢数据）", () => {
+    const rb = new RingBuffer({ maxLines: 10, maxBytes: 32 });
+    rb.push(Buffer.from("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n")); // 35B 行
+    expect(rb.drain(32).length).toBe(32);
+    expect(rb.drain(1024).toString()).toBe("aa\n"); // 余量含换行符，下次 drain 仍可读
   });
 });
 

@@ -42,6 +42,7 @@ const OPERATION_RISK = new Map<string, RiskLevel>([
   ["debug_control", RiskLevel.HW_CONTROL],
   // 内部 RPC 方法（webview 通道）
   ["core.demoInfo", RiskLevel.READ],
+  ["build.run", RiskLevel.BUILD],
   ["toolchain.check", RiskLevel.READ],
   ["toolchain.detect", RiskLevel.READ],
   ["project.create", RiskLevel.FILE_WRITE],

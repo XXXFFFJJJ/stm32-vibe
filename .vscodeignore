@@ -8,6 +8,9 @@ test/**
 src/**
 webview-ui/src/**
 mcp-server/**
+!mcp-server/dist/**
+mcp-server/dist/**/*.ts
+mcp-server/dist/**/*.map
 *.ts
 *.map
 tsconfig.json
@@ -22,3 +25,5 @@ __pycache__/**
 .claude/**
 tmprepro/**
 _redact_check.js
+swarm.yml
+.swarm/**

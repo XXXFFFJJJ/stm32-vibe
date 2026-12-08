@@ -37,7 +37,8 @@ import {
 import { parseHardFaultContext } from "./debug/hardfault";
 import { TraceCollector } from "./rtos/collector";
 import { runAgentLoop } from "./agent/loop";
-import { PatchOperation } from "./security/patch";
+import { PatchOperation, renderUnifiedDiff } from "./security/patch";
+import { newCorrelationId } from "./core/correlation";
 
 const VIEW_ID = "stm32Vibe.workbench";
 
@@ -45,6 +46,108 @@ let EXTENSION_URI: vscode.Uri;
 
 let channel: WebviewChannel | undefined;
 const sessionAuthz = new SessionAuthz();
+
+/**
+ * 通道门级写操作（审查 P0-3）：在分派前完成授权——
+ * sessionAuthz.check 未通过 → 用户确认副作用 → 授予级别 → 才允许分派。
+ */
+const GATED_WRITES = new Map<string, { level: RiskLevel; ttlMs: number }>([
+  ["file.applyPatch", { level: RiskLevel.FILE_WRITE, ttlMs: 60_000 }],
+  ["file.rollbackPatch", { level: RiskLevel.FILE_WRITE, ttlMs: 60_000 }],
+  ["agent.run", { level: RiskLevel.FILE_WRITE, ttlMs: 300_000 }],
+  ["serial.open", { level: RiskLevel.SERIAL_WRITE, ttlMs: 300_000 }],
+]);
+
+/** 无对话框即授权的操作（既有产品语义：创建新目录拒绝覆盖 / 已确认端口的写入）。 */
+const SILENT_GRANTS = new Map<string, { level: RiskLevel; ttlMs: number }>([
+  ["project.create", { level: RiskLevel.FILE_WRITE, ttlMs: 60_000 }],
+  ["serial.write", { level: RiskLevel.SERIAL_WRITE, ttlMs: 60_000 }],
+]);
+
+/** Webview 通道授权门：每个请求在分派前经 sessionAuthz.check 判定（审查 P0-3）。 */
+async function authorizeWebviewOperation(
+  operation: string,
+  payload?: unknown,
+): Promise<void> {
+  try {
+    sessionAuthz.check(operation); // 未注册/级别不足 → PERMISSION_DENIED
+    return;
+  } catch (e) {
+    const denied = e as { code?: string };
+    if (denied?.code !== "PERMISSION_DENIED") throw e;
+    const gated = GATED_WRITES.get(operation);
+    if (gated) {
+      if (!(await confirmWriteOperation(operation, payload))) {
+        throw e; // 用户拒绝 → 未授权（静默拒绝，不回错误信封）
+      }
+      sessionAuthz.grant(gated.level, gated.ttlMs);
+      return;
+    }
+    const silent = SILENT_GRANTS.get(operation);
+    if (silent) {
+      sessionAuthz.grant(silent.level, silent.ttlMs);
+      return;
+    }
+    throw e; // L2+ 且无确认路径 → 拒绝（fail-closed）
+  }
+}
+
+/** 门级确认内容（L2+ 副作用先展示再授权；补丁展示真实 diff）。 */
+async function confirmWriteOperation(
+  operation: string,
+  payload?: unknown,
+): Promise<boolean> {
+  switch (operation) {
+    case "file.applyPatch": {
+      const p = payload as { filePath?: string; newContent?: string } | undefined;
+      const folder = vscode.workspace.workspaceFolders?.[0];
+      let diff = "(diff unavailable)";
+      if (p?.filePath && typeof p.newContent === "string" && folder) {
+        try {
+          const preview = await previewPatch(folder.uri.fsPath, {
+            filePath: p.filePath,
+            newContent: p.newContent,
+          });
+          diff = renderUnifiedDiff(preview.oldContent, preview.newContent);
+        } catch {
+          diff = `(preview failed for ${p.filePath})`;
+        }
+      }
+      const pick = await vscode.window.showInformationMessage(
+        `Apply patch to ${p?.filePath ?? "?"}?\n\n${diff}`,
+        "Apply",
+      );
+      return pick === "Apply";
+    }
+    case "file.rollbackPatch": {
+      const backupPath = (payload as { backupPath?: string } | undefined)?.backupPath;
+      const pick = await vscode.window.showInformationMessage(
+        `Restore original content from backup ${backupPath ?? "?"}?`,
+        "Restore",
+      );
+      return pick === "Restore";
+    }
+    case "agent.run": {
+      const patches = (payload as { patches?: { filePath: string }[] } | undefined)?.patches ?? [];
+      const names = patches.map((x) => x.filePath).join(", ");
+      const pick = await vscode.window.showInformationMessage(
+        `Agent will apply ${patches.length} patch(es) to: ${names || "(none)"}. Continue?`,
+        "Continue",
+      );
+      return pick === "Continue";
+    }
+    case "serial.open": {
+      const port = (payload as { port?: string } | undefined)?.port;
+      const pick = await vscode.window.showInformationMessage(
+        `Open serial port ${port}?（后续可发送数据）`,
+        "Open",
+      );
+      return pick === "Open";
+    }
+    default:
+      return false;
+  }
+}
 
 // 硬件服务（M1 骨架：serial 为 Mock；flash 驱动为桩，OpenOCD 真实驱动
 // 在 M1 硬件验证通过后接入——在此之前 flash.status 只报告状态，不暴露编程入口）
@@ -357,7 +460,10 @@ class WorkbenchViewProvider implements vscode.WebviewViewProvider {
     onDispose?: (dispose: () => void) => void,
   ): void {
     diag(`${label} entered`, capturedContext);
+    // 审查 P0-3：通道装配授权门——每个请求分派前经 sessionAuthz.check 判定；
+    // L2+ 在门内确认副作用后授予级别（不再留空对象 "fail-open"）。
     const ch = createWebviewChannel(webview, {
+      authorize: (operation, payload) => authorizeWebviewOperation(operation, payload),
     });
     channel = ch;
 
@@ -383,30 +489,25 @@ class WorkbenchViewProvider implements vscode.WebviewViewProvider {
       const p = payload as { projectName: string; framework: "hal" | "ll" };
       const folder = vscode.workspace.workspaceFolders?.[0];
       if (!folder) throw vibeError("INVALID_ARGUMENT", "no workspace folder open", "extension.context");
-      // 一次点击即建（仅创建新目录、拒绝覆盖既有——无覆写风险，无需二次确认）
-      sessionAuthz.grant(RiskLevel.FILE_WRITE, 60_000);
-      try {
-        const outDirAbs = path.join(folder.uri.fsPath, p.projectName);
-        if (fs.existsSync(outDirAbs)) {
-          return { ok: false, error: `'${p.projectName}' already exists; refusing to overwrite` };
-        }
-        const result = await generateProjectToDisk(folder.uri.fsPath, {
-          projectName: p.projectName,
-          chip: "STM32F103C8T6",
-          framework: p.framework,
-          outDir: p.projectName,
-        });
-        // 建完即打开（资源管理器可见——即时反馈）
-        void vscode.commands.executeCommand("revealFileInOS", vscode.Uri.file(outDirAbs));
-        return {
-          ok: true,
-          outDir: p.projectName,
-          workspaceRoot: folder.uri.fsPath,
-          files: result.files.map((f) => f.relativePath),
-        };
-      } finally {
-        sessionAuthz.revoke(RiskLevel.FILE_WRITE);
+      // 一次点击即建（仅创建新目录、拒绝覆盖既有——无覆写风险；授权由通道门完成）
+      const outDirAbs = path.join(folder.uri.fsPath, p.projectName);
+      if (fs.existsSync(outDirAbs)) {
+        return { ok: false, error: `'${p.projectName}' already exists; refusing to overwrite` };
       }
+      const result = await generateProjectToDisk(folder.uri.fsPath, {
+        projectName: p.projectName,
+        chip: "STM32F103C8T6",
+        framework: p.framework,
+        outDir: p.projectName,
+      });
+      // 建完即打开（资源探索器可见——即时反馈）
+      void vscode.commands.executeCommand("revealFileInOS", vscode.Uri.file(outDirAbs));
+      return {
+        ok: true,
+        outDir: p.projectName,
+        workspaceRoot: folder.uri.fsPath,
+        files: result.files.map((f) => f.relativePath),
+      };
     });
 
     ch.webview.register("serial.list", async () => {
@@ -414,17 +515,12 @@ class WorkbenchViewProvider implements vscode.WebviewViewProvider {
     });
 
     // 串口打开 + 发送（审计 #11：此前无 RPC 注册——后端能力未接线）
+    // 打开确认与授权在通道门完成（审查 P0-3）；此处仅执行
     ch.webview.register("serial.open", async (payload) => {
-      const path = (payload as { port: string }).port;
-      const pick = await vscode.window.showInformationMessage(
-        `Open serial port ${path}?（后续可发送数据）`,
-          "Open",
-        );
-      if (pick !== "Open") return { ok: false, cancelled: true };
-      sessionAuthz.grant(RiskLevel.SERIAL_WRITE, 300_000);
+      const port = (payload as { port: string }).port;
       try {
-        await (serial as unknown as { openPort: (p: string, b: number) => Promise<void> }).openPort(path, 115200);
-        return { ok: true, port: path };
+        await (serial as unknown as { openPort: (p: string, b: number) => Promise<void> }).openPort(port, 115200);
+        return { ok: true, port };
       } catch (e) {
         const msg = e instanceof Error ? e.message : String(e);
         return { ok: false, error: msg };
@@ -439,7 +535,6 @@ class WorkbenchViewProvider implements vscode.WebviewViewProvider {
       if (typeof w.write !== "function") {
         return { ok: false, error: "serial port not open (open it first via serial.open)" };
       }
-      sessionAuthz.grant(RiskLevel.SERIAL_WRITE, 60_000);
       try {
         await w.write(Buffer.from(p.data, "utf8"));
         return { ok: true, bytesWritten: Buffer.byteLength(p.data, "utf8") };
@@ -515,19 +610,20 @@ class WorkbenchViewProvider implements vscode.WebviewViewProvider {
     });
 
     ch.webview.register("file.applyPatch", async (payload) => {
-      const p = payload as { filePath: string; newContent: string };
+      const p = payload as { filePath: string; newContent: string; expectedOldSha256?: string };
       const folder = vscode.workspace.workspaceFolders?.[0];
       if (!folder) throw vibeError("INVALID_ARGUMENT", "no workspace folder open", "extension.context");
-      // 确认（webview 调用方已展示 Diff；此处为 L2 授权门）
-      const pick = await vscode.window.showInformationMessage(
-        `Apply patch to ${p.filePath}?`,
-        "Apply",
-      );
-      if (pick !== "Apply") return { ok: false, cancelled: true };
-      // 授权接通：Apply 确认 = L2 授权（审计报告 #1）；60s TTL 内执行并撤销
-      sessionAuthz.grant(RiskLevel.FILE_WRITE, 60_000);
+      // 确认与授权已在通道门完成（含真实 diff，审查 P0-3）；此处只做安全写盘。
+      // webview 预览后回传 expectedOldSha256（可选）则校验磁盘内容未被外部修改。
+      const preview = await previewPatch(folder.uri.fsPath, { filePath: p.filePath, newContent: p.newContent });
       try {
-        const result = await applyPatch(folder.uri.fsPath, { filePath: p.filePath, newContent: p.newContent }, `web-${Date.now().toString(36)}`);
+        // 唯一 correlation 身份：apply 生成的备份名即回滚键（审查 P0-2）
+        const result = await applyPatch(
+          folder.uri.fsPath,
+          { filePath: p.filePath, newContent: p.newContent },
+          newCorrelationId("web"),
+          p.expectedOldSha256 ?? preview.oldSha256,
+        );
         return result;
       } finally {
         sessionAuthz.revoke(RiskLevel.FILE_WRITE);
@@ -538,10 +634,10 @@ class WorkbenchViewProvider implements vscode.WebviewViewProvider {
       const backupPath = (payload as { backupPath: string }).backupPath;
       const folder = vscode.workspace.workspaceFolders?.[0];
       if (!folder) throw vibeError("INVALID_ARGUMENT", "no workspace folder open", "extension.context");
-      // 回滚亦为写操作：授权接通（审计报告 #1）
-      sessionAuthz.grant(RiskLevel.FILE_WRITE, 60_000);
+      // 回滚亦为写操作：确认与授权在通道门完成；correlation 从备份文件名解析，
+      // 与 applyPatch 的备份命名是同一身份（审查 P0-2），无需（也不应）另传 id。
       try {
-        return await rollbackPatch(folder.uri.fsPath, backupPath, `rollback-${Date.now().toString(36)}`);
+        return await rollbackPatch(folder.uri.fsPath, backupPath);
       } finally {
         sessionAuthz.revoke(RiskLevel.FILE_WRITE);
       }
@@ -656,20 +752,18 @@ class WorkbenchViewProvider implements vscode.WebviewViewProvider {
       return { tasks: traceCollector.taskStats(), timeline: traceCollector.timeline(50) };
     });
 
-    // Agent 闭环（模块 16）
+    // Agent 闭环（模块 16）：门级确认（L2）+ 每个补丁的真实 diff 确认（循环内）
     ch.webview.register("agent.run", async (payload) => {
       const patches = (payload as { patches: PatchOperation[] }).patches;
       const folder = vscode.workspace.workspaceFolders?.[0];
       if (!folder) throw vibeError("INVALID_ARGUMENT", "no workspace folder open", "extension.context");
-      // 授权接通：每个补丁的 Apply 确认即授权（审计报告 #1）
-      sessionAuthz.grant(RiskLevel.FILE_WRITE, 300_000);
       try {
         return await runAgentLoop(folder.uri.fsPath, patches, {
-            confirm: async (preview) => {
-              const pick = await vscode.window.showInformationMessage(preview, "Apply");
-              return pick === "Apply";
-            },
-          });
+          confirm: async (previewText) => {
+            const pick = await vscode.window.showInformationMessage(previewText, "Apply");
+            return pick === "Apply";
+          },
+        });
       } finally {
         sessionAuthz.revoke(RiskLevel.FILE_WRITE);
       }

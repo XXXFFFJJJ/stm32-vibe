@@ -76,6 +76,12 @@ export class RingBuffer {
       const rest = Buffer.from(text.subarray(start));
       this.partial = [rest]; // 半行暂存
       this.byteSize += rest.length;
+      // partial 自身也封顶（审计修复：无换行长流曾使 partial 无限增长）
+      if (rest.length > this.maxBytes) {
+        const kept = Buffer.from(rest.subarray(rest.length - this.maxBytes));
+        this.byteSize -= rest.length - kept.length;
+        this.partial = [kept];
+      }
     }
     // 双上限淘汰：行数 + 字节（防单个超大 chunk 绕过——采纳计划 #1）
     while (
@@ -95,6 +101,17 @@ export class RingBuffer {
     for (let i = this.lines.length - 1; i >= 0 && taken < maxBytes; i--) {
       const line = this.lines[i]!;
       if (taken + line.length > maxBytes && i < this.lines.length - 1) break; // 保留超限的旧行
+      if (i === this.lines.length - 1 && taken + line.length > maxBytes) {
+        // 审计修复：最新行自身超限时只取前 maxBytes 字节，余量保留到 partial（不静默丢数据）
+        const take = maxBytes - taken;
+        parts.unshift(Buffer.from(line.subarray(0, take)));
+        taken += take;
+        this.byteSize -= take;
+        const suffix = Buffer.from(line.subarray(take));
+        if (suffix.length > 0) this.partial.unshift(suffix);
+        this.lines.splice(i, 1);
+        break;
+      }
       parts.unshift(line);
       taken += line.length;
       this.byteSize -= line.length; // 同步扣减（复核 #1）
@@ -120,6 +137,7 @@ export class RingBuffer {
   clear(): void {
     this.lines = [];
     this.partial = [];
+    this.byteSize = 0; // 审计修复：byteSize 必须随缓冲一起清零
   }
 }
 

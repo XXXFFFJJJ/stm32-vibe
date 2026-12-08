@@ -44,14 +44,28 @@ npm test          # 109 unit tests
 npm run package   # vsce → stm32-vibe-*.vsix
 ```
 
-MCP Server（独立进程，stdio 传输）：
+MCP Server（独立进程，stdio 传输，随 VSIX 分发）：
+
+```bash
+npm run package     # 构建并打包；VSIX 内含 mcp-server/dist/server.js（esbuild 单文件 bundle，依赖已内联）
+```
+
+安装后从扩展目录运行（`<扩展安装目录>/mcp-server/dist/server.js`）：
+
+```bash
+node <扩展目录>/mcp-server/dist/server.js   # STM32_VIBE_WORKSPACE=/path STM32_VIBE_ALLOW_SIDE_EFFECTS=1
+```
+
+本地开发（改源码后重新构建）：
 
 ```bash
 cd mcp-server
 npm install
-npm run build     # esbuild 单文件 bundle
-node dist/server.js   # STM32_VIBE_WORKSPACE=/path STM32_VIBE_ALLOW_SIDE_EFFECTS=1
+npm run build
+node dist/server.js
 ```
+
+外部 AI 客户端注册方式见 `mcp-server/src/server.ts` 文件头注释。
 
 ## 文档
 

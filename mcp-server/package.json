@@ -6,7 +6,7 @@
   "main": "dist/server.js",
   "scripts": {
     "typecheck": "tsc -p tsconfig.json --noEmit",
-    "build": "npm run typecheck && esbuild src/server.ts --bundle --outfile=dist/server.js --platform=node --format=cjs --external:@modelcontextprotocol/sdk --external:zod --log-level=warning",
+    "build": "npm run typecheck && esbuild src/server.ts --bundle --outfile=dist/server.js --platform=node --format=cjs --log-level=warning",
     "test": "vitest run",
     "start": "node dist/server.js"
   },

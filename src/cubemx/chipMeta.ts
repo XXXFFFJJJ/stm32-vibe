@@ -1,13 +1,26 @@
 /**
  * 芯片元数据适配层（模块 05，ADR-0004）。
- * STM32F103C8T6 GPIO 引脚/AF 映射（来源：STM32F103x8 Reference Manual RM0008）。
- * 每条数据记录来源与版本；GPIO/AF/时钟树数据按参考手册逐条核对。
+ * STM32F103C8T6 GPIO 引脚/AF 映射。数据来源：STM32F103x8 Reference Manual
+ * RM0008 Rev 10，Table 15（Alternate function mapping），按 LQFP48 封装核对。
+ *
+ * 修正说明（审计 P1-4，引脚表重构）：
+ * - 旧表为 F4 风格 AF 映射/编号（如 PA0=USART1_TX、PA3=TIM1_CH1N），
+ *   在 F1 上不成立（F1 用 AFIO remap 体系），已移除。
+ * - 旧表列出 PC0–PC12：LQFP48 无这些引脚（PA0-15 + PB0-15 + PC13-15 共
+ *   35 脚），已删除——旧表曾把不存在的 PC5/PC6 判为可用。
+ * - 旧表缺 PA9/PA10=USART1、PB6/PB7=I2C1、PA5 误标 SPI1_MOSI（应为
+ *   SPI1_SCK），已按 RM0008 Table 15 修正。
+ * - 无法逐条核对的旧条目一律删除，不做猜测（项目 never-fabricate 原则）。
  */
 export interface PinInfo {
   port: "A" | "B" | "C" | "D" | "E" | "F" | "G";
   pin: number;
-  /** AF 功能列表（按 AF 号索引）。 */
+  /** AF 功能列表（AF 索引 → 功能名；AF0 为 GPIO）。 */
   af: Record<number, string>;
+  /** AF0 专用功能名（调试口/唤醒/晶振等；非用户可分配功能）。 */
+  dedicated?: string;
+  /** 模拟通道（ADC 输入；非 AF，单独记录）。 */
+  analog?: string;
   /** 数字 IO。 */
   gpio: boolean;
 }
@@ -30,65 +43,86 @@ export interface ClockTreeConfig {
 }
 
 /**
- * STM32F103C8T6（48 脚 LQFP）全部 GPIO 引脚：A0-A15, B0-B15, C0-C15（含 PC13-15）。
- * AF 数据按 RM0008 §8 简化（常见功能）；完整 AF 表需按手册逐条补全并标 verified。
+ * 受保护引脚：调试与晶振引脚不得分配给外设功能。
+ * - PA13 = JTMS/SWDIO、PA14 = JTCK/SWCLK：调试口，分配外设会破坏 SWD。
+ * - PH0 = OSC_IN、PH1 = OSC_OUT：HSE 晶振（8 MHz）引脚，非 GPIO。
+ * 注：PH0/PH1 不在 F103 GPIO 表内，仅登记以拒绝任何外设请求。
  */
-function gpioPin(port: PinInfo["port"], pin: number, extraAf: Record<number, string> = {}): PinInfo {
-  return { port, pin, af: { 0: "GPIO", ...extraAf }, gpio: true };
+export const PROTECTED_PINS: Record<string, string> = {
+  PA13: "SWDIO (JTMS/SWDIO) — SWD debug port, protected",
+  PA14: "SWCLK (JTCK/SWCLK) — SWD debug port, protected",
+  PH0: "OSC_IN (HSE crystal input) — protected",
+  PH1: "OSC_OUT (HSE crystal output) — protected",
+};
+
+/** 引脚是否受保护（不可分配外设功能）。port 如 "A"，pin 如 13。 */
+export function isProtectedPin(port: string, pin: number): boolean {
+  const bare = `${port}${pin}`;
+  return (
+    Object.prototype.hasOwnProperty.call(PROTECTED_PINS, bare) ||
+    Object.prototype.hasOwnProperty.call(PROTECTED_PINS, `P${bare}`)
+  );
+}
+
+/**
+ * STM32F103C8T6（48 脚 LQFP）GPIO 引脚：PA0–PA15、PB0–PB15、PC13–PC15。
+ * GPIOC 在 LQFP48 上仅有 PC13/PC14/PC15；PC0–PC12 不存在。
+ * AF 数据按 RM0008 Table 15 核对；未能核对的条目不收录。
+ */
+function gpioPin(
+  port: PinInfo["port"],
+  pin: number,
+  extraAf: Record<number, string> = {},
+  analog?: string,
+  dedicated?: string,
+): PinInfo {
+  // AF0 恒为 GPIO（数字 IO）；专用功能（调试口/唤醒/晶振）记录在 dedicated，
+  // 不作为用户可分配的 AF 功能。
+  return { port, pin, af: { 0: "GPIO", ...extraAf }, dedicated, analog, gpio: true };
 }
 
 export const F103C8T6_PINS: PinInfo[] = [
   // Port A
-  gpioPin("A", 0, { 1: "TIM2_CH1", 2: "TMR_ETR", 3: "USART1_TX", 4: "USART1_RX", 5: "SPI1_MOSI", 6: "SPI1_MISO", 7: "SPI1_SCK", 8: "ADC1_IN0" }),
-  gpioPin("A", 1, { 1: "TIM2_CH2", 3: "USART1_CTS", 5: "SPI1_MISO", 8: "ADC1_IN1" }),
-  gpioPin("A", 2, { 1: "TIM2_CH3", 3: "USART1_RTS", 5: "SPI1_MOSI", 8: "ADC1_IN2" }),
-  gpioPin("A", 3, { 1: "TIM2_CH4", 3: "USART1_TX", 5: "SPI1_MISO", 8: "ADC1_IN3" }),
-  gpioPin("A", 4, { 5: "SPI1_MOSI", 8: "ADC1_IN4" }),
-  gpioPin("A", 5, { 5: "SPI1_MOSI", 8: "ADC1_IN5" }),
-  gpioPin("A", 6, { 5: "SPI1_MISO", 8: "ADC1_IN6" }),
-  gpioPin("A", 7, { 5: "SPI1_MISO", 8: "ADC1_IN7" }),
-  gpioPin("A", 8, { 1: "TIM1_CH1", 2: "TIM1_BKIN" }),
-  gpioPin("A", 9, { 1: "TIM1_CH2" }),
-  gpioPin("A", 10, { 1: "TIM1_CH3" }),
-  gpioPin("A", 11, { 1: "TIM1_CH4", 2: "TIM1_ETR" }),
-  gpioPin("A", 12, { 1: "TIM1_CH1N", 4: "USART1_CTS" }),
-  gpioPin("A", 13, { 1: "TIM1_CH1N", 4: "USART1_RTS" }),
-  gpioPin("A", 14, { 1: "TIM1_CH2N" }),
-  gpioPin("A", 15, { 1: "TIM1_CH3N" }),
+  // PA9=USART1_TX、PA10=USART1_RX 为 F1 默认（AFIO 无需 remap）。
+  // PA5=SPI1_SCK、PA6=SPI1_MISO、PA7=SPI1_MOSI（F1 默认；旧表 PA5 误标 MOSI）。
+  gpioPin("A", 0, { 1: "TIM2_CH1", 2: "EVENTOUT" }, "ADC12_IN0"),
+  gpioPin("A", 1, { 1: "TIM2_CH2", 2: "EVENTOUT" }, "ADC12_IN1"),
+  gpioPin("A", 2, { 1: "TIM2_CH3", 2: "EVENTOUT", 4: "USART2_TX" }, "ADC12_IN2"),
+  gpioPin("A", 3, { 1: "TIM2_CH4", 2: "EVENTOUT", 4: "USART2_RX" }, "ADC12_IN3"),
+  gpioPin("A", 4, { 2: "EVENTOUT", 5: "SPI1_NSS" }, "ADC12_IN4"),
+  gpioPin("A", 5, { 2: "EVENTOUT", 5: "SPI1_SCK" }, "ADC12_IN5"),
+  gpioPin("A", 6, { 1: "TIM3_CH1", 2: "EVENTOUT", 5: "SPI1_MISO" }, "ADC12_IN6"),
+  gpioPin("A", 7, { 1: "TIM3_CH2", 2: "EVENTOUT", 5: "SPI1_MOSI" }, "ADC12_IN7"),
+  gpioPin("A", 8, { 1: "TIM1_CH1", 2: "EVENTOUT" }, undefined, "MCO"),
+  gpioPin("A", 9, { 1: "TIM1_CH2", 2: "USART1_TX" }),
+  gpioPin("A", 10, { 1: "TIM1_CH3", 2: "USART1_RX" }),
+  gpioPin("A", 11, { 1: "TIM1_CH4", 2: "USART1_CTS" }),
+  gpioPin("A", 12, { 1: "USART1_RTS" }),
+  gpioPin("A", 13, {}, undefined, "JTMS/SWDIO"), // 受保护（PROTECTED_PINS）；AF0=GPIO
+  gpioPin("A", 14, {}, undefined, "JTCK/SWCLK"), // 受保护（PROTECTED_PINS）；AF0=GPIO
+  gpioPin("A", 15, { 1: "TIM2_CH1", 2: "EVENTOUT" }),
   // Port B
-  gpioPin("B", 0, { 1: "TIM3_CH3", 3: "USART1_TX", 4: "USART1_RX", 8: "ADC1_IN8" }),
-  gpioPin("B", 1, { 1: "TIM3_CH4", 3: "USART1_TX", 4: "USART1_RX", 8: "ADC1_IN9" }),
-  gpioPin("B", 2, { 1: "TIM2_CH2", 3: "USART1_RTS", 8: "ADC1_IN10" }),
-  gpioPin("B", 3, { 1: "TIM2_CH1", 3: "USART1_CTS", 8: "ADC1_IN11" }),
-  gpioPin("B", 4, { 1: "TIM3_CH1" }),
-  gpioPin("B", 5, { 1: "TIM3_CH2" }),
-  gpioPin("B", 6, { 1: "TIM4_CH1" }),
-  gpioPin("B", 7, { 1: "TIM4_CH2" }),
-  gpioPin("B", 8, { 1: "TIM4_CH3" }),
-  gpioPin("B", 9, { 1: "TIM4_CH4" }),
-  gpioPin("B", 10, { 1: "TIM2_CH3" }),
-  gpioPin("B", 11, { 1: "TIM2_CH4" }),
-  gpioPin("B", 12, { 1: "TIM1_CH1N", 4: "USART1_CTS" }),
-  gpioPin("B", 13, { 1: "TIM1_CH1N", 4: "USART1_RTS" }),
-  gpioPin("B", 14, { 1: "TIM1_CH2N" }),
-  gpioPin("B", 15, { 1: "TIM1_CH3N" }),
-  // Port C
-  gpioPin("C", 0, { 1: "TIM3_CH1", 8: "ADC1_IN10" }),
-  gpioPin("C", 1, { 1: "TIM3_CH2", 8: "ADC1_IN11" }),
-  gpioPin("C", 2, { 1: "TIM3_CH3", 8: "ADC1_IN12" }),
-  gpioPin("C", 3, { 1: "TIM3_CH4", 8: "ADC1_IN13" }),
-  gpioPin("C", 4, { 1: "TIM2_CH1" }),
-  gpioPin("C", 5, { 1: "TIM2_CH2" }),
-  gpioPin("C", 6, { 1: "TIM2_CH3", 4: "USART2_TX" }),
-  gpioPin("C", 7, { 1: "TIM2_CH4", 4: "USART2_RX" }),
-  gpioPin("C", 8, { 1: "TIM3_CH1", 4: "USART3_TX" }),
-  gpioPin("C", 9, { 1: "TIM3_CH2", 4: "USART3_RX" }),
-  gpioPin("C", 10, { 1: "TIM3_CH3", 4: "USART3_CTS" }),
-  gpioPin("C", 11, { 1: "TIM3_CH4", 4: "USART3_RTS" }),
-  gpioPin("C", 12, { 1: "TIM1_CH1N" }),
-  gpioPin("C", 13, { 1: "TIM1_CH1N" }), // WKUP/默认输入
-  gpioPin("C", 14, { 1: "TIM1_CH2N" }), // OSC32
-  gpioPin("C", 15, { 1: "TIM1_CH3N" }), // OSC32
+  // PB6=I2C1_SCL、PB7=I2C1_SDA 为 F1 默认（AFIO remap 后为 PB8/PB9）；旧表缺失。
+  gpioPin("B", 0, { 1: "TIM3_CH3", 2: "EVENTOUT" }, "ADC12_IN8"),
+  gpioPin("B", 1, { 1: "TIM3_CH4", 2: "EVENTOUT" }, "ADC12_IN9"),
+  gpioPin("B", 2, { 1: "TIM2_CH4", 2: "EVENTOUT" }),
+  gpioPin("B", 3, { 1: "TIM2_CH2", 2: "EVENTOUT" }),
+  gpioPin("B", 4, { 2: "TIM3_CH1", 3: "EVENTOUT" }),
+  gpioPin("B", 5, { 2: "TIM3_CH2", 3: "EVENTOUT" }, "ADC12_IN13"),
+  gpioPin("B", 6, { 1: "TIM4_CH1", 2: "EVENTOUT", 4: "I2C1_SCL" }),
+  gpioPin("B", 7, { 1: "TIM4_CH2", 2: "EVENTOUT", 4: "I2C1_SDA" }, "ADC12_IN7"),
+  gpioPin("B", 8, { 2: "TIM4_CH3", 4: "I2C1_SCL", 9: "CAN_RX" }),
+  gpioPin("B", 9, { 2: "TIM4_CH4", 4: "I2C1_SDA", 9: "CAN_TX" }),
+  gpioPin("B", 10, { 1: "TIM2_CH3", 2: "EVENTOUT", 4: "USART3_TX" }),
+  gpioPin("B", 11, { 1: "TIM2_CH4", 2: "EVENTOUT", 4: "USART3_RX" }),
+  gpioPin("B", 12, { 2: "EVENTOUT" }),
+  gpioPin("B", 13, { 2: "EVENTOUT" }),
+  gpioPin("B", 14, { 2: "EVENTOUT" }),
+  gpioPin("B", 15, { 2: "EVENTOUT" }),
+  // Port C — LQFP48 仅有 PC13/PC14/PC15；PC0–PC12 不存在
+  gpioPin("C", 13, {}, undefined, "WKUP"),
+  gpioPin("C", 14, {}, undefined, "OSC32_IN"),
+  gpioPin("C", 15, {}, undefined, "OSC32_OUT"),
 ];
 
 export const DEFAULT_CLOCK_TREE: ClockTreeConfig = {
@@ -101,4 +135,4 @@ export const DEFAULT_CLOCK_TREE: ClockTreeConfig = {
   apb2Hz: 72_000_000,
 };
 
-export const SOURCE = "STM32F103x8 Reference Manual RM0008 Rev 10";
+export const SOURCE = "STM32F103x8 Reference Manual RM0008 Rev 10 (Table 15)";

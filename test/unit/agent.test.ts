@@ -66,4 +66,32 @@ describe("agent loop", () => {
     expect(result.steps[3]!.status).toBe("skipped");
     expect(result.steps[4]!.status).toBe("skipped");
   });
+
+  it("同一文件两个补丁：各自独立备份 + 确认文案含真实 diff（审查 P0-2/P0-3）", async () => {
+    const patches: PatchOperation[] = [
+      { filePath: "main.c", newContent: "int main(void){return 1;}\n" },
+      { filePath: "main.c", newContent: "int main(void){return 2;}\n" },
+    ];
+    const confirmTexts: string[] = [];
+    const result = await runAgentLoop(ws, patches, {
+      confirm: async (previewText) => {
+        confirmTexts.push(previewText);
+        return true;
+      },
+    });
+    expect(result.ok).toBe(true);
+    expect(confirmTexts).toHaveLength(2);
+    // 确认文案不再是仅文件名+行数：包含真实 -/+ diff 行
+    for (const t of confirmTexts) {
+      expect(t).toContain("--- main.c ---");
+      expect(t).toContain("@@");
+      expect(t).toMatch(/^[-+]/m);
+    }
+    // 最终内容 = 第二个补丁
+    expect(fs.readFileSync(path.join(ws, "main.c"), "utf8")).toContain("return 2");
+    // 两个补丁各自独立备份（互不覆盖，回滚链完整）
+    const backups = fs.readdirSync(ws).filter((f) => f.startsWith("main.c.bak-"));
+    expect(backups).toHaveLength(2);
+    expect(new Set(backups).size).toBe(2);
+  });
 });

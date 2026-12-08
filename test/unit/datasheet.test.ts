@@ -51,6 +51,60 @@ describe("driver generation", () => {
     expect(header).toContain("/* TODO(p28): MODE9");
   });
 
+  it("审计修复：width=32 → 全掩码 0xffffffffu（JS 1<<32===1 曾致掩码归零）", () => {
+    const wide = {
+      peripheral: "DBG",
+      baseAddress: 0xE0042000,
+      registers: [
+        {
+          name: "DBG->ID",
+          address: 0xE0042004,
+          peripheral: "DBG",
+          page: 1,
+          source: "RM",
+          fields: [{ name: "IDCODE", bitOffset: 0, bitWidth: 32, access: "ro", verified: true }],
+        },
+      ],
+    };
+    const header = generateHeader([wide]);
+    expect(header).toContain("0xffffffffu");
+    expect(header).not.toContain("0x0u /*");
+  });
+
+  it("审计修复：offset=31 → 掩码 0x80000000u（旧代码生成负数字面量 0x-80000000u）", () => {
+    const top = {
+      peripheral: "PWR",
+      baseAddress: 0x40007000,
+      registers: [
+        {
+          name: "PWR->CR",
+          address: 0x40007004,
+          peripheral: "PWR",
+          page: 1,
+          source: "RM",
+          fields: [{ name: "DBP", bitOffset: 31, bitWidth: 1, access: "rw", verified: true }],
+        },
+        {
+          name: "PWR->CSR",
+          address: 0x40007008,
+          peripheral: "PWR",
+          page: 1,
+          source: "RM",
+          fields: [{ name: "WUF", bitOffset: 0, bitWidth: 1, access: "rw", verified: true }],
+        },
+      ],
+    };
+    const header = generateHeader([top]);
+    expect(header).toContain("0x80000000u");
+    expect(header).not.toContain("0x-");
+  });
+
+  it("审计修复：init 写值不再双重解引用（宏已是 lvalue）", () => {
+    const source = generateSource([samplePeriph]);
+    expect(source).toContain("GPIOA_CRH_ADDR = value;");
+    expect(source).not.toContain("*GPIOA_CRH_ADDR");
+  });
+
   it("生成的源文件包含 init 函数", () => {
     const source = generateSource([samplePeriph]);
     expect(source).toContain("GPIOA_CRH_init");

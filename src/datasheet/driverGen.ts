@@ -29,7 +29,10 @@ export function generateHeader(registers: PeripheralRegisters[]): string {
       const regName = reg.name.replace(/->/g, "_").replace(/[^A-Za-z0-9]/g, "_").toUpperCase();
       lines.push(`#define ${regName}_ADDR   (*(__IO uint32_t *)0x${reg.address.toString(16)}u)`);
       for (const f of reg.fields) {
-        const mask = ((1 << f.bitWidth) - 1) << f.bitOffset;
+        // 审计修复：JS 移位在 width=32 时 (1<<32)===1 → 掩码归零；offset=31 时为负数
+        // → 生成 0x-80000000u 非法字面量。用无符号 32 位安全计算。
+        const fieldMask = f.bitWidth >= 32 ? 0xffffffff : (1 << f.bitWidth) - 1;
+        const mask = (fieldMask << f.bitOffset) >>> 0;
         lines.push(
           `/* p${f.page}: ${f.name} [${f.access}] offset=${f.bitOffset} width=${f.bitWidth} mask=0x${mask.toString(16)} */`,
         );
@@ -71,7 +74,8 @@ export function generateSource(registers: PeripheralRegisters[]): string {
       const fname = reg.name.replace(/->/g, "_").replace(/[^A-Za-z0-9]/g, "_");
       const macro = `${fname.toUpperCase()}_ADDR`;
       lines.push(`void ${fname}_init(uint32_t value) {`);
-      lines.push(`    *${macro} = value;`);
+      // 审计修复：宏 *_ADDR 已是解引用后的 lvalue，此处再 * 一次构成双重解引用，编译失败
+      lines.push(`    ${macro} = value;`);
       lines.push(`}`);
       lines.push("");
     }
