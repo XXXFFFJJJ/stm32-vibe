@@ -1,0 +1,767 @@
+/**
+ * STM32-VIBE 扩展入口（任务 01：插件底座与 RPC）。
+ * 职责：注册 Activity Bar 视图、装配 Webview 通道、注册演示服务方法。
+ * 领域服务（真正的构建/串口/烧录）从 M1 起逐模块挂到 webview/endpoint 上。
+ */
+import * as fs from "node:fs";
+import * as path from "node:path";
+import * as vscode from "vscode";
+import { createWebviewChannel, WebviewChannel } from "./webview/rpcChannel";
+import { RPC_PROTOCOL_VERSION } from "./core/rpc";
+import { vibeError } from "./core/errors";
+import { VscodeConfig } from "./config/vscodeConfig";
+import { SessionAuthz, RiskLevel } from "./security/authz";
+import { evaluateToolchain } from "./toolchain/detector";
+import { generateProjectToDisk } from "./project/generator";
+import { MockSerialBackend, SerialBackend } from "./hardware/serialBackend";
+import { FlashController, FlashDriver, createDiskImageVerifier } from "./hardware/flashController";
+import { createCubeProgrammerDriver, detectCubeProgrammer } from "./hardware/cubeProgrammerDriver";
+import { SerialportBackend } from "./hardware/serialportBackend";
+import { Logger, LogChannel } from "./core/logger";
+import {
+  buildDiagnosticPack,
+  previewDiagnosticPack,
+  packToJson,
+} from "./diagnostics/diagnosticPack";
+import { previewPatch, applyPatch, rollbackPatch } from "./security/patch";
+import { checkConflictsRules, generateInitCode, F103C8T6_PINS, DEFAULT_CLOCK_TREE } from "./cubemx";
+import {
+  generateHeader,
+  generateSource,
+  driverStats,
+  validateRegister,
+  validateRegisterEnhanced,
+  isCleanRegister,
+  PeripheralRegisters,
+} from "./datasheet";
+import { parseHardFaultContext } from "./debug/hardfault";
+import { TraceCollector } from "./rtos/collector";
+import { runAgentLoop } from "./agent/loop";
+import { PatchOperation } from "./security/patch";
+
+const VIEW_ID = "stm32Vibe.workbench";
+
+let EXTENSION_URI: vscode.Uri;
+
+let channel: WebviewChannel | undefined;
+const sessionAuthz = new SessionAuthz();
+
+// 硬件服务（M1 骨架：serial 为 Mock；flash 驱动为桩，OpenOCD 真实驱动
+// 在 M1 硬件验证通过后接入——在此之前 flash.status 只报告状态，不暴露编程入口）
+// 串口真实后端（serialport）；Electron ABI 不兼容时回退 Mock（诊断可区分）
+// 缓冲行数来自用户配置 serialBufferLines（审查发现 #1：此前被忽略）
+const serialSettings = VscodeConfig.read();
+const serial: SerialBackend = createRealSerial() ?? new MockSerialBackend(undefined, true, serialSettings.serialBufferLines);
+
+function createRealSerial(): SerialBackend | null {
+  try {
+    const candidate = new SerialportBackend(serialSettings.serialBufferLines);
+    // 审计 #2：加载延迟到 listPorts——预触发，ABI 失败在 diag 标注（UI 可区分 mock）
+    void candidate.listPorts().then(
+      () => diag('serial backend: serialport real'),
+      (e) => diag('serialport load failed (Electron ABI?): ' + (e instanceof Error ? e.message : String(e))),
+    );
+    return candidate;
+  } catch (e) {
+    diag('serialport unavailable: ' + (e instanceof Error ? e.message : String(e)) + '; using Mock');
+    return null;
+  }
+}
+const flashDriver: FlashDriver = createCubeProgrammerDriver();
+const flashController = new FlashController(flashDriver, {
+  summary: "",
+  confirm: async () => false, // 桩期间：任何 flash 调用都走取消（真实确认流 M1 接 UI）
+}, createDiskImageVerifier((p) => path.resolve(vscode.workspace.workspaceFolders?.[0]?.uri.fsPath ?? process.cwd(), p)));
+
+// 可观测性：6 个 OutputChannel（Serial/Build/Flash/MCP/Debug/Audit——总计划 §8.2；审查 #4 修正注释）
+function createChannelSink(context: vscode.ExtensionContext): Record<LogChannel, vscode.OutputChannel> {
+  const names: Record<LogChannel, string> = {
+    Serial: "STM32-VIBE Serial",
+    Build: "STM32-VIBE Build",
+    Flash: "STM32-VIBE Flash",
+    MCP: "STM32-VIBE MCP",
+    Debug: "STM32-VIBE Debug",
+    Audit: "STM32-VIBE Audit",
+  };
+  const channels: Partial<Record<LogChannel, vscode.OutputChannel>> = {};
+  (Object.keys(names) as LogChannel[]).forEach((ch) => {
+    channels[ch] = vscode.window.createOutputChannel(names[ch]);
+    context.subscriptions.push(channels[ch]!);
+  });
+  return channels as Record<LogChannel, vscode.OutputChannel>;
+}
+
+let channels: Record<LogChannel, vscode.OutputChannel> | undefined;
+let logger: Logger | undefined;
+/** activate 捕获的 context（供 diag 文件写入）。 */
+let capturedContext: vscode.ExtensionContext | undefined;
+let workbenchOpened = false; // 每次激活仅自动开一次面板（审计报告 #2）
+
+/** 获取已装配的 Logger（activate 中创建；失败时回退内建无 sink）。 */
+function getLogger(): Logger {
+  if (!logger) {
+    logger = new Logger({ write: () => {} });
+  }
+  return logger;
+}
+
+/** 诊断通道：OutputChannel + 全局存储文件双写（文件直读排障用）。 */
+let diagChannel: vscode.OutputChannel | undefined;
+function diag(msg: string, context?: vscode.ExtensionContext): void {
+  const stamp = `${new Date().toISOString()} ${msg}`;
+  try {
+    if (!diagChannel) {
+      diagChannel = vscode.window.createOutputChannel("STM32-VIBE Diagnostics");
+    }
+    diagChannel.appendLine(stamp);
+  } catch {
+    /* 诊断不可用时静默 */
+  }
+  try {
+    if (context?.globalStorageUri) {
+      const fs = require("node:fs");
+      const p = context.globalStorageUri.fsPath;
+      fs.mkdirSync(p, { recursive: true });
+      fs.appendFileSync(`${p}/diag.log`, stamp + "\n");
+    }
+  } catch {
+    /* 文件不可用时静默 */
+  }
+}
+
+export function activate(context: vscode.ExtensionContext): void {
+  capturedContext = context;
+  diag("activate() entered", context);
+  try {
+    EXTENSION_URI = context.extensionUri;
+    channels = createChannelSink(context);
+  logger = new Logger({
+    write: (entry) => {
+      channels?.[entry.channel]?.appendLine(
+        `${entry.timestamp} [${entry.channel}/${entry.level}] ${entry.message}` +
+          (entry.data !== undefined ? ` ${JSON.stringify(entry.data)}` : ""),
+      );
+    },
+  });
+  const provider = new WorkbenchViewProvider();
+  context.subscriptions.push(
+    vscode.window.registerWebviewViewProvider(VIEW_ID, provider, {
+      webviewOptions: { retainContextWhenHidden: true },
+    }),
+  );
+  diag("provider registered for view " + VIEW_ID, capturedContext);
+
+  // 工作台面板（可靠入口：WebviewPanel，规避 WebviewView 加载竞态）
+  context.subscriptions.push(
+    vscode.commands.registerCommand("stm32-vibe.workbench.open", async () => {
+      try {
+        await openWorkbenchPanel();
+      } catch (e) {
+        const msg = e instanceof Error ? e.message : String(e);
+        diag(`workbench.open failed: ${msg}`, capturedContext);
+        vscode.window.showErrorMessage(`STM32-VIBE: open workbench failed: ${msg}`);
+      }
+    }),
+  );
+
+  // 演示命令：读当前生效配置（真实配置 UI 在后续模块）
+  context.subscriptions.push(
+    vscode.commands.registerCommand("stm32-vibe.config.show", async () => {
+      const settings = VscodeConfig.read();
+      await vscode.window.showInformationMessage(
+        `STM32-VIBE config: toolchainTimeoutMs=${settings.toolchainTimeoutMs}, ` +
+          `parallelism=${settings.buildParallelism}, buffer=${settings.serialBufferLines}`,
+      );
+    }),
+  );
+
+  // 工程创建命令（L2：写文件；目标目录已存在时拒绝，防用户代码被覆盖）
+  context.subscriptions.push(
+    vscode.commands.registerCommand("stm32-vibe.project.create", async () => {
+      const folder = vscode.workspace.workspaceFolders?.[0];
+      if (!folder) {
+        await vscode.window.showErrorMessage("STM32-VIBE: open a workspace folder first");
+        return;
+      }
+      const name = await vscode.window.showInputBox({
+        prompt: "Project name",
+        validateInput: (v) => (/^[A-Za-z0-9_-]+$/.test(v) ? undefined : "alphanumeric, '-', '_' only"),
+      });
+      if (!name) return;
+      const items: Array<vscode.QuickPickItem & { framework: "hal" | "ll" }> = [
+        { label: "HAL", description: "CubeMX / CubeF1 固件包提供库源码", framework: "hal" },
+        { label: "LL", description: "bare-metal 寄存器直写", framework: "ll" },
+      ];
+      const picked = await vscode.window.showQuickPick(items, {
+        placeHolder: "Framework",
+      });
+      if (!picked) return;
+      const fw = picked.framework;
+      const outDirAbs = path.join(folder.uri.fsPath, name);
+      if (fs.existsSync(outDirAbs)) {
+        await vscode.window.showErrorMessage(
+          `STM32-VIBE: '${name}' already exists at ${outDirAbs}; refusing to overwrite existing project`,
+        );
+        return;
+      }
+      try {
+        const result = await generateProjectToDisk(folder.uri.fsPath, {
+          projectName: name,
+          chip: "STM32F103C8T6",
+          framework: fw,
+          outDir: name,
+        });
+        await vscode.window.showInformationMessage(
+          `STM32-VIBE: project '${name}' created at ${outDirAbs} (${result.files.length} files)`,
+        );
+      } catch (e) {
+        await vscode.window.showErrorMessage(
+          `STM32-VIBE project create failed: ${e instanceof Error ? e.message : String(e)}`,
+        );
+      }
+    }),
+  );
+
+  // 工具链命令：异步检测（activate 不等待）；Problems 集成由 task 侧按需挂接
+  context.subscriptions.push(
+    vscode.commands.registerCommand("stm32-vibe.toolchain.check", async () => {
+      const started = Date.now();
+      const log = getLogger();
+      try {
+        const report = await evaluateToolchain();
+        log.audit(
+          "toolchain.check",
+          "{}",
+          "ok",
+          Date.now() - started,
+          report.correlationId,
+        );
+        const summary = report.tools
+          .map((t) => `${t.tool}@${t.version ?? "?"}`)
+          .join(", ");
+        await vscode.window.showInformationMessage(
+          `STM32-VIBE toolchain OK: ${summary}` +
+            (report.missingOptional.length
+              ? ` (optional missing: ${report.missingOptional.join(", ")})`
+              : ""),
+        );
+      } catch (e) {
+        log.audit(
+          "toolchain.check",
+          "{}",
+          "error",
+          Date.now() - started,
+        );
+        const msg = e instanceof Error ? e.message : String(e);
+        log.error("Build", `toolchain check failed: ${msg}`);
+        await vscode.window.showErrorMessage(`STM32-VIBE toolchain check failed: ${msg}`);
+      }
+    }),
+  );
+
+  // 诊断包导出：先预览 → 用户确认 → 写工作区内文件（L2 写文件）
+  context.subscriptions.push(
+    vscode.commands.registerCommand("stm32-vibe.diagnostics.export", async () => {
+      const log = getLogger();
+      const pack = buildDiagnosticPack({
+        pluginVersion: "0.1.0",
+        platform: process.platform,
+        toolchains: [],
+        ports: [],
+        logs: log.recentLogs(30),
+        errors: [],
+        audit: log.recentAudits(20),
+        generatedAt: new Date().toISOString(),
+      });
+      const preview = previewDiagnosticPack(pack);
+      const ok = await vscode.window.showInformationMessage(
+        preview,
+        "Export diagnostic pack…",
+      );
+      if (ok !== "Export diagnostic pack…") return;
+      const folder = vscode.workspace.workspaceFolders?.[0];
+      if (!folder) {
+        await vscode.window.showErrorMessage("STM32-VIBE: open a workspace folder first");
+        return;
+      }
+      const target = await vscode.window.showSaveDialog({
+        defaultUri: vscode.Uri.joinPath(folder.uri, "stm32-vibe-diagnostics.json"),
+        filters: { JSON: ["json"] },
+      });
+      if (!target) return;
+      await vscode.workspace.fs.writeFile(
+        target,
+        Buffer.from(packToJson(pack), "utf8"),
+      );
+      log.audit("diagnostics.export", `{to: ${target.fsPath}}`, "ok");
+      await vscode.window.showInformationMessage(
+        `STM32-VIBE: diagnostic pack exported to ${target.fsPath}`,
+      );
+    }),
+  );
+  diag("activate fully completed; all commands registered", capturedContext);
+
+  // 自动打开工作台面板（WebviewView 握手竞态规避；每次扩展激活仅一次——审计报告 #2）
+  if (!workbenchOpened) {
+    workbenchOpened = true;
+    setTimeout(() => {
+      try {
+        void openWorkbenchPanel();
+        diag("auto-open workbench panel triggered", capturedContext);
+      } catch (e) {
+        diag(`auto-open failed: ${e instanceof Error ? e.message : String(e)}`, capturedContext);
+      }
+    }, 300);
+  }
+  } catch (e) {
+    const msg = e instanceof Error ? e.message : String(e);
+    diag(`activate() FAILED: ${msg}\n${e instanceof Error ? e.stack : ""}`);
+    vscode.window.showErrorMessage(`STM32-VIBE: activate failed: ${msg}`);
+    throw e;
+  }
+}
+
+export function deactivate(): void {
+  channel?.dispose();
+}
+
+/** Webview 视图提供者：创建/复用面板并装配 RPC 通道。 */
+class WorkbenchViewProvider implements vscode.WebviewViewProvider {
+  resolveWebviewView(
+    webviewView: vscode.WebviewView,
+    _context: vscode.WebviewViewResolveContext<unknown>,
+  ): void | Thenable<void> {
+    // 防御：任何解析异常都写入 OutputChannel 并上抛为结构化错误，
+    // 避免 VS Code 静默显示 "no data provider" 而无从排查。
+    try {
+      // 审计报告 #4：图标点击只渲染欢迎视图（面板由激活时自动打开或命令打开，
+      // 避免重复叠开第二个面板）
+      this.doResolve(
+        webviewView.webview,
+        "resolveWebviewView",
+        (d) => webviewView.onDidDispose(d),
+      );
+      diag("resolveWebviewView completed; html written", capturedContext);
+    } catch (e) {
+      const msg = e instanceof Error ? e.message : String(e);
+      diag(`resolveWebviewView FAILED: ${msg}`, capturedContext);
+      getLogger().error("MCP", `resolveWebviewView failed: ${msg}`);
+      vscode.window.showErrorMessage(`STM32-VIBE: view resolve failed: ${msg}`);
+      throw e;
+    }
+  }
+
+  private doResolve(
+    webview: vscode.Webview,
+    label: string,
+    onDispose?: (dispose: () => void) => void,
+  ): void {
+    diag(`${label} entered`, capturedContext);
+    const ch = createWebviewChannel(webview, {
+    });
+    channel = ch;
+
+    webview.options = {
+      enableScripts: true,
+      enableForms: false,
+      enableCommandUris: false,
+      localResourceRoots: [
+        vscode.Uri.joinPath(EXTENSION_URI, "media"),
+        vscode.Uri.joinPath(EXTENSION_URI, "webview-ui", "dist"),
+      ],
+    };
+
+    ch.webview.register("core.demoInfo", () => ({
+      extensionVersion: "0.1.0",
+      rpcProtocolVersion: RPC_PROTOCOL_VERSION,
+      workspace: vscode.workspace.workspaceFolders?.map((f) => f.uri.fsPath) ?? [],
+      timestamp: new Date().toISOString(),
+    }));
+
+    // 工程创建（L2：写文件；webview 面板调用，需确认）
+    ch.webview.register("project.create", async (payload) => {
+      const p = payload as { projectName: string; framework: "hal" | "ll" };
+      const folder = vscode.workspace.workspaceFolders?.[0];
+      if (!folder) throw vibeError("INVALID_ARGUMENT", "no workspace folder open", "extension.context");
+      // 一次点击即建（仅创建新目录、拒绝覆盖既有——无覆写风险，无需二次确认）
+      sessionAuthz.grant(RiskLevel.FILE_WRITE, 60_000);
+      try {
+        const outDirAbs = path.join(folder.uri.fsPath, p.projectName);
+        if (fs.existsSync(outDirAbs)) {
+          return { ok: false, error: `'${p.projectName}' already exists; refusing to overwrite` };
+        }
+        const result = await generateProjectToDisk(folder.uri.fsPath, {
+          projectName: p.projectName,
+          chip: "STM32F103C8T6",
+          framework: p.framework,
+          outDir: p.projectName,
+        });
+        // 建完即打开（资源管理器可见——即时反馈）
+        void vscode.commands.executeCommand("revealFileInOS", vscode.Uri.file(outDirAbs));
+        return {
+          ok: true,
+          outDir: p.projectName,
+          workspaceRoot: folder.uri.fsPath,
+          files: result.files.map((f) => f.relativePath),
+        };
+      } finally {
+        sessionAuthz.revoke(RiskLevel.FILE_WRITE);
+      }
+    });
+
+    ch.webview.register("serial.list", async () => {
+      return { ports: await serial.listPorts() };
+    });
+
+    // 串口打开 + 发送（审计 #11：此前无 RPC 注册——后端能力未接线）
+    ch.webview.register("serial.open", async (payload) => {
+      const path = (payload as { port: string }).port;
+      const pick = await vscode.window.showInformationMessage(
+        `Open serial port ${path}?（后续可发送数据）`,
+          "Open",
+        );
+      if (pick !== "Open") return { ok: false, cancelled: true };
+      sessionAuthz.grant(RiskLevel.SERIAL_WRITE, 300_000);
+      try {
+        await (serial as unknown as { openPort: (p: string, b: number) => Promise<void> }).openPort(path, 115200);
+        return { ok: true, port: path };
+      } catch (e) {
+        const msg = e instanceof Error ? e.message : String(e);
+        return { ok: false, error: msg };
+      } finally {
+        sessionAuthz.revoke(RiskLevel.SERIAL_WRITE);
+      }
+    });
+
+    ch.webview.register("serial.write", async (payload) => {
+      const p = payload as { data: string };
+      const w = serial as unknown as { write: (d: Buffer) => Promise<void> };
+      if (typeof w.write !== "function") {
+        return { ok: false, error: "serial port not open (open it first via serial.open)" };
+      }
+      sessionAuthz.grant(RiskLevel.SERIAL_WRITE, 60_000);
+      try {
+        await w.write(Buffer.from(p.data, "utf8"));
+        return { ok: true, bytesWritten: Buffer.byteLength(p.data, "utf8") };
+      } catch (e) {
+        return { ok: false, error: e instanceof Error ? e.message : String(e) };
+      } finally {
+        sessionAuthz.revoke(RiskLevel.SERIAL_WRITE);
+      }
+    });
+
+    ch.webview.register("serial.read", async () => {
+      const data = serial.readBuffered(4096);
+      return { bytes: data.length, hex: data.toString("hex") };
+    });
+
+    // 构建 RPC（真实 cmake --build；诚实错误——此前扩展侧无构建链路，审计 #10）
+    ch.webview.register("build.run", async (payload) => {
+      const folder = vscode.workspace.workspaceFolders?.[0];
+      if (!folder) throw vibeError("INVALID_ARGUMENT", "no workspace folder open", "build.run");
+      const preset = (payload as { preset?: string })?.preset ?? "Debug";
+      const { execFile } = await import("node:child_process");
+      const out = await new Promise<{ code: number; stdout: string; stderr: string }>((resolve) => {
+        let stdout = "";
+        let stderr = "";
+        const child = execFile(
+          "cmake", ["--build", "--preset", preset],
+          { cwd: folder.uri.fsPath, windowsHide: true, timeout: 300_000, maxBuffer: 4 * 1024 * 1024 },
+          (err, out, errOut) => {
+            if (err && (err as NodeJS.ErrnoException).code === "ENOENT") {
+              resolve({ code: 127, stdout: "", stderr: "cmake not found on PATH" });
+              return;
+            }
+            stdout = String(out);
+            stderr = String(errOut);
+            resolve({ code: err ? (err as { code?: number }).code ?? 1 : 0, stdout, stderr });
+          },
+        );
+        child.stdout?.setEncoding("utf8");
+        child.stderr?.setEncoding("utf8");
+        child.stdout?.on("data", (d) => (stdout += d));
+        child.stderr?.on("data", (d) => (stderr += d));
+      });
+      return {
+        ok: out.code === 0,
+        preset,
+        exitCode: out.code,
+        outputTail: out.stdout.slice(-3000) + out.stderr.slice(-1500),
+      };
+    });
+
+    ch.webview.register("flash.status", async () => {
+      const cli = (flashDriver as unknown as { cliPath: string | null }).cliPath;
+      const backend = serial instanceof MockSerialBackend ? "mock" : "serialport";
+      // 诚实状态（审计报告 #3）：驱动未探测/未确认/烧录中分级，不统一报 ready
+      return {
+        cliDetected: cli !== null,
+        busy: flashController.busy,
+        confirmed: false, // 真实确认流待 M1 硬件验证
+        state: cli === null
+          ? "driver-not-detected"
+          : "detected-unverified",
+        cubeProgrammerCli: cli ?? "not detected",
+        serialBackend: backend,
+      };
+    });
+
+    // 文件修改安全闭环（模块 13，L2）：预览 → 确认 → 备份 → 原子写 → 可回滚
+    ch.webview.register("file.previewPatch", async (payload) => {
+      const p = payload as { filePath: string; newContent: string };
+      const folder = vscode.workspace.workspaceFolders?.[0];
+      if (!folder) throw vibeError("INVALID_ARGUMENT", "no workspace folder open", "extension.context");
+      return await previewPatch(folder.uri.fsPath, { filePath: p.filePath, newContent: p.newContent });
+    });
+
+    ch.webview.register("file.applyPatch", async (payload) => {
+      const p = payload as { filePath: string; newContent: string };
+      const folder = vscode.workspace.workspaceFolders?.[0];
+      if (!folder) throw vibeError("INVALID_ARGUMENT", "no workspace folder open", "extension.context");
+      // 确认（webview 调用方已展示 Diff；此处为 L2 授权门）
+      const pick = await vscode.window.showInformationMessage(
+        `Apply patch to ${p.filePath}?`,
+        "Apply",
+      );
+      if (pick !== "Apply") return { ok: false, cancelled: true };
+      // 授权接通：Apply 确认 = L2 授权（审计报告 #1）；60s TTL 内执行并撤销
+      sessionAuthz.grant(RiskLevel.FILE_WRITE, 60_000);
+      try {
+        const result = await applyPatch(folder.uri.fsPath, { filePath: p.filePath, newContent: p.newContent }, `web-${Date.now().toString(36)}`);
+        return result;
+      } finally {
+        sessionAuthz.revoke(RiskLevel.FILE_WRITE);
+      }
+    });
+
+    ch.webview.register("file.rollbackPatch", async (payload) => {
+      const backupPath = (payload as { backupPath: string }).backupPath;
+      const folder = vscode.workspace.workspaceFolders?.[0];
+      if (!folder) throw vibeError("INVALID_ARGUMENT", "no workspace folder open", "extension.context");
+      // 回滚亦为写操作：授权接通（审计报告 #1）
+      sessionAuthz.grant(RiskLevel.FILE_WRITE, 60_000);
+      try {
+        return await rollbackPatch(folder.uri.fsPath, backupPath, `rollback-${Date.now().toString(36)}`);
+      } finally {
+        sessionAuthz.revoke(RiskLevel.FILE_WRITE);
+      }
+    });
+
+    ch.webview.register("diagnostics.pack", async () => {
+      const pack = buildDiagnosticPack({
+        pluginVersion: "0.1.0",
+        platform: process.platform,
+        toolchains: [],
+        ports: [],
+        logs: logger!.recentLogs(30),
+        errors: [],
+        audit: logger!.recentAudits(20),
+        generatedAt: new Date().toISOString(),
+      });
+      return previewDiagnosticPack(pack);
+    });
+
+    ch.webview.register("toolchain.check", async () => {
+      try {
+        const report = await evaluateToolchain();
+        return {
+          ok: true,
+          tools: report.tools.map((t) => ({
+            tool: t.tool,
+            version: t.version,
+          })),
+          missingOptional: report.missingOptional,
+        };
+      } catch (e) {
+        // vibeError 是普通对象（非 Error 实例）——提取结构化字段而非 String()
+        const msg =
+          e && typeof e === "object" && "message" in e
+            ? String((e as { message: unknown }).message)
+            : e instanceof Error
+              ? e.message
+              : String(e);
+        // tools 字段必须存在（webview data.tools.map 防御——QA 崩溃根因）
+        return { ok: false, error: msg, tools: [], missingOptional: [] };
+      }
+    });
+
+    // CubeProgrammer 探测（用户机器真实可用）
+    ch.webview.register("hardware.cubeprog", async () => {
+      const cli = await detectCubeProgrammer();
+      return {
+        available: cli !== null,
+        cliPath: cli ?? null,
+        serialBackend: serial instanceof MockSerialBackend ? "mock (serialport unavailable)" : "serialport (real)",
+      };
+    });
+
+    // Mini-CubeMX（模块 05）：引脚冲突检查 + 代码生成
+    ch.webview.register("cubemx.checkConflicts", async (payload) => {
+      const reqs = (payload as { requests: { port: string; pin: number; function: string }[] }).requests;
+      return checkConflictsRules(reqs, F103C8T6_PINS, DEFAULT_CLOCK_TREE);
+    });
+
+    ch.webview.register("cubemx.generate", async (payload) => {
+      const p = payload as { requests: { port: string; pin: number; function: string }[]; projectName: string };
+      return generateInitCode(p.requests, DEFAULT_CLOCK_TREE, p.projectName);
+    });
+
+    // 数据手册驱动生成（模块 08；增强校验：重叠/重复/越界拒绝生成——计划 #4）
+    ch.webview.register("datasheet.genHeader", async (payload) => {
+      const regs = payload as PeripheralRegisters[];
+      const problems: string[] = [];
+      for (const p of regs) for (const r of p.registers) {
+        validateRegister(r);
+        if (!isCleanRegister(r)) {
+          problems.push(`${r.name}: ${validateRegisterEnhanced(r).filter((f) => f.severity === "error").map((f) => f.code).join(",")}`);
+        }
+      }
+      if (problems.length > 0) return { ok: false, problems };
+      return { ok: true, header: generateHeader(regs), stats: driverStats(regs) };
+    });
+
+    ch.webview.register("datasheet.genSource", async (payload) => {
+      const regs = payload as PeripheralRegisters[];
+      const problems: string[] = [];
+      for (const p of regs) for (const r of p.registers) {
+        validateRegister(r);
+        if (!isCleanRegister(r)) {
+          problems.push(`${r.name}: ${validateRegisterEnhanced(r).filter((f) => f.severity === "error").map((f) => f.code).join(",")}`);
+        }
+      }
+      if (problems.length > 0) return { ok: false, problems };
+      return { ok: true, source: generateSource(regs), stats: driverStats(regs) };
+    });
+
+    // HardFault 解析（模块 06）
+    ch.webview.register("debug.hardfault", async (payload) => {
+      const p = payload as { excReturn: number; frame: number[] };
+      return parseHardFaultContext(p.excReturn, p.frame);
+    });
+
+    // RTOS 追踪（模块 07）
+    const traceCollector = new TraceCollector();
+    ch.webview.register("rtos.pushEvent", async (payload) => {
+      const p = payload as { eventType: string; taskId: number; timestamp: number; data?: number[] };
+      traceCollector.push({
+        eventType: p.eventType as any,
+        taskId: p.taskId,
+        timestamp: p.timestamp,
+        data: p.data ? new Uint8Array(p.data) : undefined,
+      });
+      return { ok: true, count: traceCollector.eventCount };
+    });
+
+    ch.webview.register("rtos.stats", async () => {
+      return { tasks: traceCollector.taskStats(), timeline: traceCollector.timeline(50) };
+    });
+
+    // Agent 闭环（模块 16）
+    ch.webview.register("agent.run", async (payload) => {
+      const patches = (payload as { patches: PatchOperation[] }).patches;
+      const folder = vscode.workspace.workspaceFolders?.[0];
+      if (!folder) throw vibeError("INVALID_ARGUMENT", "no workspace folder open", "extension.context");
+      // 授权接通：每个补丁的 Apply 确认即授权（审计报告 #1）
+      sessionAuthz.grant(RiskLevel.FILE_WRITE, 300_000);
+      try {
+        return await runAgentLoop(folder.uri.fsPath, patches, {
+            confirm: async (preview) => {
+              const pick = await vscode.window.showInformationMessage(preview, "Apply");
+              return pick === "Apply";
+            },
+          });
+      } finally {
+        sessionAuthz.revoke(RiskLevel.FILE_WRITE);
+      }
+    });
+
+    const html = renderHtml(webview, EXTENSION_URI);
+    webview.html = html;
+    diag(`${label}: html set (${html.length} chars)`, capturedContext);
+
+    webview.onDidReceiveMessage((msg) => {
+      Promise.resolve(ch.routeInbound(msg)).then((ok) => {
+        if (!ok) {
+          // 诊断：记录未识别消息（authz 拒绝或未注册）——Output 频道可查
+          const m = msg as { method?: string; kind?: string };
+          diag(
+            `unrecognized webview message: kind=${m?.kind ?? "?"} method=${m?.method ?? "(none)"}`,
+            capturedContext,
+          );
+          void vscode.window.showWarningMessage(
+            `STM32-VIBE: unrecognized webview message (${m?.method ?? m?.kind ?? "unknown"})`,
+          );
+        }
+      });
+    });
+
+    if (onDispose) onDispose(() => {
+      ch.dispose();
+      if (channel === ch) channel = undefined;
+    });
+  }
+}
+
+/**
+ * WebviewPanel 工作台（可靠入口：命令创建，规避 WebviewView 加载竞态）。
+ * 面板生命周期由调用方（命令）持有。
+ */
+export async function openWorkbenchPanel(): Promise<void> {
+  const panel = vscode.window.createWebviewPanel(
+    "stm32Vibe.workbenchPanel",
+    "STM32-VIBE Workbench",
+    vscode.ViewColumn.Two,
+    {
+      enableScripts: true,
+      enableForms: false,
+      enableCommandUris: false,
+      retainContextWhenHidden: true,
+      localResourceRoots: [
+        vscode.Uri.joinPath(EXTENSION_URI, "media"),
+        vscode.Uri.joinPath(EXTENSION_URI, "webview-ui", "dist"),
+      ],
+    },
+  );
+  const provider = new WorkbenchViewProvider();
+  (provider as unknown as {
+    doResolve: (w: vscode.Webview, l: string, d?: (x: () => void) => void) => void;
+  })["doResolve"](panel.webview, "workbenchPanel", (d) => panel.onDidDispose(d));
+}
+
+/** 生成严格 CSP 的 webview HTML；静态脚本为本地打包的 bundle。 */
+function renderHtml(webview: vscode.Webview, extensionUri: vscode.Uri): string {
+  const nonce = getNonce();
+  const scriptUri = webview
+    .asWebviewUri(
+      vscode.Uri.joinPath(
+        extensionUri,
+        "webview-ui",
+        "dist",
+        "bundle.js",
+      ),
+    )
+    .toString();
+  return `<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<meta http-equiv="Content-Security-Policy"
+  content="default-src 'none'; script-src 'nonce-${nonce}'; style-src 'unsafe-inline'; img-src ${webview.cspSource}">
+<title>STM32-VIBE Workbench</title>
+</head>
+<body>
+<div id="root"></div>
+<script nonce="${nonce}" src="${scriptUri}"></script>
+</body>
+</html>`;
+}
+
+function getNonce(): string {
+  let text = "";
+  const possible = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
+  for (let i = 0; i < 32; i++) {
+    text += possible.charAt(Math.floor(Math.random() * possible.length));
+  }
+  return text;
+}

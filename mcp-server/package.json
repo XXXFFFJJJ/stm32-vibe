@@ -1,0 +1,23 @@
+{
+  "name": "stm32-vibe-mcp-server",
+  "version": "0.1.0",
+  "private": true,
+  "description": "STM32-VIBE MCP server — exposes embedded toolchain/device/diagnostic tools to external AI clients over stdio.",
+  "main": "dist/server.js",
+  "scripts": {
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "build": "npm run typecheck && esbuild src/server.ts --bundle --outfile=dist/server.js --platform=node --format=cjs --external:@modelcontextprotocol/sdk --external:zod --log-level=warning",
+    "test": "vitest run",
+    "start": "node dist/server.js"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "^1.12.0",
+    "zod": "^3.23.8"
+  },
+  "devDependencies": {
+    "@types/node": "^22.10.0",
+    "esbuild": "^0.24.0",
+    "typescript": "^5.7.2",
+    "vitest": "^2.1.8"
+  }
+}

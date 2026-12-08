@@ -1,0 +1,44 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  test:
+    strategy:
+      matrix:
+        os: [windows-latest, ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - run: npm ci
+      - run: npx tsc -p ./ --noEmit
+      - run: npx vitest run
+      - run: npm run build
+      - run: npx vsce package --no-dependencies --allow-star-activation
+      - name: VSIX content check
+        run: |
+          unzip -l stm32-vibe-*.vsix | grep -E "extension/(src|test|docs|mcp-server)/" && exit 1 || true
+
+  mcp:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Build MCP server
+        working-directory: mcp-server
+        run: |
+          npm ci
+          npx tsc -p tsconfig.json
+          npx esbuild src/server.ts --bundle --outfile=dist/server.js --platform=node --format=cjs --external:@modelcontextprotocol/sdk --external:zod
+      - name: E2E stdio
+        working-directory: mcp-server
+        run: node test/fixtures/e2e-stdio.js

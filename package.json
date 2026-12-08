@@ -1,0 +1,140 @@
+{
+  "name": "stm32-vibe",
+  "displayName": "STM32-VIBE",
+  "description": "STM32 embedded development workbench: project creation, toolchain detection, build, flash, serial, debug — exposed to external AI clients via MCP.",
+  "version": "0.1.0",
+  "publisher": "local-dev",
+  "engines": {
+    "vscode": "^1.90.0"
+  },
+  "categories": [
+    "Embedded Systems",
+    "Debuggers",
+    "Snippets"
+  ],
+  "main": "./dist/extension.js",
+  "activationEvents": [
+    "onStartupFinished",
+    "onView:stm32Vibe.welcome",
+    "onCommand:stm32-vibe.workbench.open"
+  ],
+  "contributes": {
+    "viewsContainers": {
+      "activitybar": [
+        {
+          "id": "stm32-vibe-sidebar",
+          "title": "STM32 VIBE",
+          "icon": "media/icon.svg"
+        }
+      ]
+    },
+    "views": {
+      "stm32-vibe-sidebar": [
+        {
+          "id": "stm32Vibe.welcome",
+          "name": "Welcome",
+          "viewsWelcome": [
+            {
+              "contents": "STM32-VIBE 工作台已就绪\n\n完整工作台面板（9 标签：Overview / Toolchain / Project / Serial / Flash / Diagnostics / CubeMX / RTOS / Agent）会在扩展激活后自动打开。\n\n若未自动打开：命令面板 → **STM32-VIBE: Open Workbench**\n\n[重新打开工作台](command:stm32-vibe.workbench.open)"
+            }
+          ]
+        }
+      ]
+    },
+    "commands": [
+      {
+        "command": "stm32-vibe.workbench.open",
+        "title": "STM32-VIBE: Open Workbench",
+        "category": "STM32-VIBE"
+      },
+      {
+        "command": "stm32-vibe.config.show",
+        "title": "STM32-VIBE: Show Config",
+        "category": "STM32-VIBE"
+      },
+      {
+        "command": "stm32-vibe.toolchain.check",
+        "title": "STM32-VIBE: Check Toolchain",
+        "category": "STM32-VIBE"
+      },
+      {
+        "command": "stm32-vibe.project.create",
+        "title": "STM32-VIBE: Create Project",
+        "category": "STM32-VIBE"
+      },
+      {
+        "command": "stm32-vibe.diagnostics.export",
+        "title": "STM32-VIBE: Export Diagnostic Pack",
+        "category": "STM32-VIBE"
+      },
+      {
+        "command": "stm32-vibe.cubemx.check",
+        "title": "STM32-VIBE: Check Pin Conflicts",
+        "category": "STM32-VIBE"
+      },
+      {
+        "command": "stm32-vibe.agent.run",
+        "title": "STM32-VIBE: Run Agent Loop",
+        "category": "STM32-VIBE"
+      }
+    ],
+    "configuration": {
+      "title": "STM32-VIBE",
+      "properties": {
+        "stm32Vibe.toolchainTimeoutMs": {
+          "type": "number",
+          "default": 60000,
+          "minimum": 1000,
+          "description": "工具链检测超时（毫秒）"
+        },
+        "stm32Vibe.buildParallelism": {
+          "type": "number",
+          "default": 4,
+          "minimum": 1,
+          "description": "构建并行度"
+        },
+        "stm32Vibe.serialBufferLines": {
+          "type": "number",
+          "default": 50000,
+          "minimum": 100,
+          "description": "串口环形缓冲行数"
+        },
+        "stm32Vibe.serialFlushIntervalMs": {
+          "type": "number",
+          "default": 16,
+          "minimum": 1,
+          "description": "串口批量刷新间隔（毫秒）"
+        },
+        "stm32Vibe.openocdConfigPath": {
+          "type": "string",
+          "default": "",
+          "description": "OpenOCD 配置脚本路径（工作区内）"
+        }
+      }
+    }
+  },
+  "scripts": {
+    "build:ext": "tsc -p ./",
+    "build:webview": "esbuild ./webview-ui/src/index.tsx --bundle --outfile=./webview-ui/dist/bundle.js --format=iife --platform=browser --minify --target=es2020",
+    "build": "npm run build:ext && npm run build:webview",
+    "watch:ext": "tsc -p ./ --watch",
+    "test": "vitest run",
+    "package": "vsce package --no-dependencies --allow-star-activation"
+  },
+  "dependencies": {
+    "pdfjs-dist": "^4.10.38",
+    "react": "^18.3.1",
+    "react-dom": "^18.3.1",
+    "serialport": "^13.0.0"
+  },
+  "devDependencies": {
+    "@types/node": "^22.10.0",
+    "@types/react": "^18.3.12",
+    "@types/react-dom": "^18.3.1",
+    "@types/vscode": "^1.90.0",
+    "@vscode/vsce": "^3.2.0",
+    "esbuild": "^0.24.0",
+    "typescript": "^5.7.2",
+    "vitest": "^2.1.8"
+  }
+}

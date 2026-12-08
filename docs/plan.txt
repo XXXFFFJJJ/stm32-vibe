@@ -1,0 +1,551 @@
+STM32-VIBE 2.0
+AI 驱动的 STM32 嵌入式开发平台
+改进版开发总计划 · 架构 / 模块 / 技术栈 / 里程碑 / Claude Code 执行指令
+核心定位
+外部 AI 负责思考与模型选择，STM32-VIBE 负责可靠的嵌入式工程、工具链、硬件操作、诊断证据与安全边界。
+版本：2.0 · 修订日期：2026-12-06
+
+文档说明与本次修订结论
+本文件以用户提供的《新建文稿.docx》为基础，保留其 16 个核心模块、参考项目、技术路线和 M0–M4 里程碑，并对相互矛盾的模型接入方案、开发顺序、目录结构和验收方式进行统一。
+最高优先级架构决策：STM32-VIBE 不开发模型市场、模型账号管理、Provider 管理器或模型切换功能。CCSwitch 等外部工具负责模型供应商与模型切换；Claude Code、Cursor、OpenCode 等外部 AI 客户端通过 MCP 调用 STM32-VIBE 的嵌入式工具。
+本次统一项
+最终决定
+AI 接入
+MCP 是第一版主接口；不开发内置模型管理中心。
+AI Bridge
+第一版不强制实现模型 API 代理。只有未来确有独立插件内 AI 功能时，才增加可选、最小化的模型请求适配层。
+模型密钥
+不复制保存外部 AI 客户端的模型 API Key。插件只保存自身确实需要的设备/服务凭据，并使用 VS Code SecretStorage。
+硬件能力
+编译、串口、烧录、设备信息、诊断、调试由统一服务层实现，再通过 VS Code UI 和 MCP 暴露。
+开发顺序
+先验证真实硬件链路，再扩展 MCP、AI 诊断、Mini-CubeMX、调试和 RTOS。
+验收原则
+Mock、仿真和真实硬件测试分别报告；不允许用 Mock 结果宣称真实硬件功能完成。
+目录
+1. 产品目标与边界
+2. 总体架构
+3. 16 个核心模块
+4. 技术选型与关键设计约束
+5. 项目目录结构
+6. 开发里程碑与验收标准
+7. 开源参考项目与复用策略
+8. 安全、隐私与可靠性要求
+9. Claude Code 分阶段执行方法
+10. 可直接使用的总控 Prompt
+11. 后续扩展路线
+12. 开工前默认配置与待确认事项
+
+1. 产品目标与边界
+1.1 产品定位
+STM32-VIBE 是一个以 VS Code 为入口的 STM32 嵌入式开发工作台。它整合工程创建、工具链检测、编译、烧录、串口、调试、芯片配置、数据手册知识和自动化验证，并通过 MCP 向外部 AI 客户端提供受控工具。
+1.2 不做什么
+不开发模型市场、模型账号系统、模型供应商列表、模型路由和模型切换。
+不复刻 Claude Code、Cursor、CCSwitch 等外部 AI 客户端的 Agent、聊天和模型管理能力。
+不提供绕过权限确认的任意 Shell、任意文件写入或任意硬件控制工具。
+不把尚未验证的芯片系列、引脚数据或寄存器定义宣称为完整支持。
+不在第一阶段同时实现所有 STM32 系列、所有调试器和所有远程场景。
+1.3 第一版成功标准
+使用一块明确型号的 STM32 开发板，完成：创建工程 → 检测工具链 → 编译 → 识别调试器/芯片 → 用户确认烧录 → 回读校验 → 串口收发；外部 AI 客户端可通过 MCP 读取工程/构建/串口诊断信息，并在权限确认后调用受控工具。
+1.4 核心原则
+先打通真实链路，再增加高级功能。
+AI 负责理解和建议，确定性程序负责编译、校验、写入和硬件操作。
+所有功能共享统一服务层、日志、错误模型、任务管理和权限策略。
+优先集成成熟工具，不重写 Cortex-Debug、GCC、OpenOCD 等已有能力。
+每个功能都必须有可重复的验收步骤、测试结果和未完成事项。
+2. 总体架构
+2.1 推荐架构
+┌────────────────────────────────────────────────────────────┐
+│ 外部 AI 客户端                                               │
+│ Claude Code / Cursor / OpenCode / 其他 MCP Client            │
+│ 模型与账号由 CCSwitch / 客户端自身负责                         │
+└───────────────────────────┬────────────────────────────────┘
+                            │ MCP
+┌───────────────────────────▼────────────────────────────────┐
+│ STM32-VIBE MCP Bridge                                        │
+│ Tool Registry · JSON Schema · 授权策略 · 调用审计             │
+└───────────────────────────┬────────────────────────────────┘
+                            │
+┌───────────────────────────▼────────────────────────────────┐
+│ 统一领域服务层                                                │
+│ Project · Toolchain · Build · Serial · Flash · Debug         │
+│ Context · Datasheet · Pin/Clock · RTOS · Diagnostics         │
+└───────────────┬─────────────────────────────┬────────────────┘
+                │                             │
+┌───────────────▼──────────────┐  ┌───────────▼────────────────┐
+│ VS Code Extension Host      │  │ 本地硬件/工具链适配层         │
+│ Commands · Tasks · Webview   │  │ GCC/CMake/OpenOCD/SerialPort │
+│ Config · SecretStorage       │  │ ST-Link/J-Link/USB/UART      │
+└───────────────┬──────────────┘  └────────────────────────────┘
+                │ Envelope RPC
+┌───────────────▼────────────────────────────────────────────┐
+│ React Webview：工程、终端、烧录、诊断、引脚、调试与 RTOS UI     │
+└────────────────────────────────────────────────────────────┘
+2.2 MCP 与 VS Code 插件如何协作
+MCP 是外部 AI 客户端调用工具的协议；VS Code Extension API 是插件与 VS Code 交互的机制。两者不能混为一个接口。领域服务层必须独立于 UI 和 MCP：Webview 命令与 MCP Tool 最终调用同一套服务方法，避免出现两套实现和权限规则。
+部署建议：先做一个独立、可由 MCP 客户端启动的本地 MCP Server 进程，通过明确的工作区参数连接 STM32-VIBE 的领域服务/本地代理。具体采用 stdio 还是本地 Streamable HTTP，应在 M0 验证各目标客户端的连接方式后确定。不要假设 VS Code Extension Host 天然可被外部 MCP 客户端直接调用。
+2.3 AI Bridge 的边界
+第一版将 MCP 作为唯一必需的外部 AI 接口。MCP 负责暴露工具，不负责模型推理。第一版不需要内置聊天窗口、模型 API 代理或模型 Provider。若后续确实需要插件自己发起 AI 请求，再单独提出 ADR，增加可选 AI Adapter；该 Adapter 不得演变成模型管理中心，也不得要求用户重复配置外部客户端已有的模型账号。
+2.4 Context Engine
+采集当前工作区的工程结构、C/H 文件、构建配置、芯片型号和模板版本。
+按需收集 GCC/CMake/OpenOCD 日志、串口错误、调试器状态和故障寄存器。
+提供上下文裁剪、文件大小/数量限制、忽略规则、敏感信息脱敏和来源标注。
+默认只向外部 MCP 客户端返回被请求的上下文；不得无提示扫描并上传整个工作区。
+所有路径必须限制在授权工作区内，处理符号链接和路径穿越。
+3. 16 个核心模块
+模块
+优先级
+范围与关键技术
+完成验收
+01 插件底座与 UI 通信
+P0
+VS Code Extension API、TypeScript、React Webview、Activity Bar、Envelope RPC。
+插件可激活；面板可开关；请求响应可关联；超时、错误、版本检查正常；面板恢复状态。
+02 工具链与工程生成
+P0
+异步检测 arm-none-eabi-gcc/gdb、CMake、Ninja、Make、OpenOCD、STM32CubeProgrammer、J-Link；模板生成。
+检测不阻塞 activate；可生成目标工程；Problem Matcher 将编译错误定位到 Problems。
+03 烧录与串口终端
+P0
+Node SerialPort 优先验证；xterm.js；OpenOCD/STM32CubeProgrammer；环形缓冲和烧录锁。
+真实串口收发；烧录前校验芯片/地址/大小；用户确认；回读或工具校验成功。
+04 AI 诊断与 Context Engine
+P1
+不含 Provider 管理。提供证据收集、上下文裁剪、结构化诊断结果，供外部 AI 客户端分析。
+MCP 客户端能取得明确诊断证据；日志带来源/时间；敏感数据按规则脱敏。
+05 Mini-CubeMX
+P1
+芯片引脚/AF 元数据适配层、SVG、引脚冲突、时钟树、tree-sitter-c、USER CODE 区域。
+对首批明确支持芯片完成配置、冲突检查、Diff 预览和语法/编译验证。
+06 深度调试与内存探针
+P1
+集成 Cortex-Debug；DebugConfigurationProvider；SVD；HardFault 栈帧解析。
+可启动 GDB 调试；正确处理 EXC_RETURN、PSP/MSP、浮点扩展栈帧和对齐。
+07 FreeRTOS 实时可视化
+P2
+Trace Hooks；SWO/ITM 优先、RTT 次之、UART 二进制帧备用；Canvas/uPlot。
+实际采集任务切换事件；报告采样开销、丢帧和时间戳精度。
+08 数据手册驱动生成
+P1
+PDF.js 页面/布局解析、表格抽取、章节切块、寄存器 JSON、中间校验、C 代码生成。
+寄存器字段可追溯到 PDF 页码；生成代码经 GCC 编译；不确定字段明确标注。
+09 工程化与开源发布
+P0
+ESLint、Prettier、TypeScript strict、Vitest、Mocha/@vscode/test-electron、pytest/Ruff、CI。
+三平台 CI；VSIX 内容检查；许可证清单；测试报告可复现。
+10 密钥与配置管理
+P0
+VS Code Configuration API、SecretStorage、全局/工作区配置。
+无密钥写入 settings.json、Webview 或日志；仅保存插件确实需要的凭据。
+11 可观测性与诊断包
+P0
+OutputChannel、结构化日志、脱敏诊断包、调用审计。
+serial/build/flash/mcp 等日志可定位问题；导出包无密钥和敏感内容。
+12 国际化与主题适配
+P1
+vscode.l10n、--vscode-* CSS 变量、High Contrast。
+所有用户可见文案可本地化；Light/Dark/High Contrast 可读。
+13 安全边界与隐私
+P0
+Diff 审核、原子写入、备份、工作区沙箱、权限策略、芯片/Flash 范围校验。
+文件修改和烧录必须明确授权；MCP 不能绕过 UI/安全策略。
+14 MCP 对外桥接
+P1
+MCP Server、Tool Registry、JSON Schema、工具权限、调用审计。
+至少实现只读工具与编译工具；高风险工具确认后执行；无任意 Shell 工具。
+15 模板版本迁移
+P1
+templateId/templateVersion、迁移脚本、Diff、备份和回滚。
+旧工程可检测迁移路径；迁移前预览；用户代码不被覆盖。
+16 Remote 适配
+P2
+Remote-SSH、WSL、Dev Container；Workspace Host 与 Local Machine 分层；Hardware Proxy。
+明确哪些操作在远端执行、哪些必须本机；设备访问路径可诊断。
+4. 技术选型与关键设计约束
+4.1 VS Code 与 Webview
+Extension Host 使用 TypeScript；UI 使用 React + WebviewViewProvider。
+Webview 设置严格 CSP，静态资源本地打包，不加载 CDN；Webview 不直接访问 Node.js。
+所有请求经 Extension Host，使用 Envelope RPC：protocolVersion、id、kind、method、payload、err。
+实现请求超时、取消、队列上限、背压和批量事件；大日志不能逐行触发 UI 重绘。
+使用 retainContextWhenHidden 与 getState/setState 保存必要 UI 状态；不能依赖前者代替状态持久化。
+interface RpcEnvelope<T = unknown> {
+  protocolVersion: number;
+  id: string;
+  kind: "request" | "response" | "event";
+  method?: string;
+  payload?: T;
+  err?: { code: string; message: string; details?: unknown };
+}
+4.2 工具链与工程模板
+工具检测全部异步执行并缓存，禁止在 activate() 中同步扫描磁盘或阻塞启动。
+通过 vscode.tasks.registerTaskProvider 注册构建任务；Problem Matcher 将 GCC 诊断导入 Problems。
+首批模板只承诺已实际编译验证的芯片和框架组合；系列列表只是路线图，不等于全型号支持。
+模板分层：CMSIS/启动文件/链接脚本、HAL/LL/Bare-metal/FreeRTOS、板级配置与用户代码。
+导入 .ioc 可作为后续能力；不能在没有可靠解析/映射时承诺完全兼容 CubeMX。
+4.3 串口与烧录
+第一阶段优先验证 Node.js SerialPort，SerialBackend 接口隔离实现；不预先强制引入 Go/Rust Sidecar。
+若采用原生 Node 模块，验证 VS Code Electron ABI、预编译产物、Windows/Linux/macOS 架构和升级兼容。
+终端使用 xterm.js；建议 50,000 行环形缓冲、约 16ms 批量刷新、暂停/继续、关键字/正则过滤。
+烧录流程：探测设备 → 读取芯片 IDCODE/识别型号 → 检查地址范围/镜像大小/校验和 → 用户确认 → 烧录 → 回读/校验 → 结果报告。
+使用 single-flight 锁避免并发烧录；串口端口占用、断连、权限不足等场景必须有可操作错误提示。
+4.4 MCP 工具设计
+工具名
+默认风险
+建议说明
+get_workspace_info
+低
+返回工程根目录、模板版本、芯片/框架信息，不泄露无关文件。
+get_device_info
+低
+返回已连接调试器/芯片识别结果；未知值标为 unknown。
+get_build_logs
+低
+读取最近构建日志和结构化错误。
+build_project
+中
+执行项目配置中允许的构建任务；限制工作目录、参数和并发。
+serial_read
+低
+读取指定串口会话的有限长度数据；必须明确端口与上限。
+get_diagnostics
+低
+返回结构化错误证据、来源和时间戳。
+serial_write
+中/高
+默认关闭或需逐次确认；限制端口、长度和发送频率。
+flash_firmware
+高
+逐次确认；校验芯片、地址、大小、文件来源和校验值。
+debug_control
+高
+仅开放有限动作；暂停/复位/写寄存器等分级授权。
+MCP Tool 的描述必须明确副作用、数据范围、失败方式和是否需要确认。不要暴露 execute_shell(command) 这种任意命令工具。
+4.5 Mini-CubeMX 与 C 代码修改
+建立设备元数据适配层；stm32-metapac/stm32-rs 可作为来源之一，但不能假定覆盖所有型号和完整封装引脚图。
+结合 ST 官方设备资料、CubeMX 元数据和参考手册逐型号校验；每条数据记录来源与版本。
+使用 tree-sitter-c 做结构定位；正则只用于简单文本标记识别，不能承担复杂 C 语法修改。
+保留 /* USER CODE BEGIN/END */ 区域；写入前备份、展示 Diff、确认后原子写入。
+检查 GPIO 复用、AF 冲突、外设时钟、时钟树频率约束；生成后用 arm-none-eabi-gcc -fsyntax-only 或实际构建验证。
+4.6 调试与 RTOS
+不重写 Cortex-Debug；通过 extensionDependencies 与 DebugConfigurationProvider 集成，具体依赖版本需验证。
+HardFault 解析必须依据 EXC_RETURN 判断 PSP/MSP，并处理扩展浮点栈帧、栈对齐和异常现场有效性。
+FreeRTOS 栈溢出使用 configCHECK_FOR_STACK_OVERFLOW=2 与 vApplicationStackOverflowHook；不能靠一次内存快照猜测。
+任务跟踪优先 SWO/ITM，其次 RTT，最后 UART 二进制帧；printf 高频打印会引入观察者效应。
+UART 帧格式需明确同步、事件类型、任务 ID、时间戳、溢出和校验；固定 8 字节仅在字段足够时采用。
+高频图表优先 Canvas 或 uPlot，避免频繁全量重绘。
+4.7 PDF 与驱动生成
+PDF.js 用于文本/页面布局提取；复杂寄存器表格需要版面识别与人工校验。
+按章节、表格和寄存器边界切分，不按固定 token 数硬切。
+三阶段流水线：寄存器结构化 JSON → .h/.c 驱动生成 → 编译/Mock 测试/字段一致性检查。
+每个寄存器地址、位域、复位值和访问权限必须保留数据手册页码；无法确认的字段标记为待核验，不得编造。
+使用 SHA-256 缓存解析结果，缓存键包含文件 hash、解析器版本和元数据版本。
+4.8 测试与打包修正
+普通 TypeScript 逻辑使用 Vitest；VS Code Extension API 使用 @vscode/test-electron + Mocha；Python 使用 pytest/Ruff。
+.vscodeignore 不能盲目排除 src/ 或运行必需文件；最终以实际 VSIX 内容检查为准，保留 dist/、运行资源和必需依赖。
+CI 覆盖 Windows、Linux、macOS；Linux GUI 测试按需使用 xvfb-run。
+发布目标可包括 VS Code Marketplace 与 Open VSX；先验证账号、签名/令牌和发布流程。
+依赖许可证逐项审查；MIT/Apache 依赖保留 NOTICE；GPL 依赖不是简单写一条声明就能引入，必须评估兼容性。
+5. 项目目录结构（修订版）
+以下是建议的逻辑目录，不要求第一天全部创建。按里程碑逐步落地，避免产生大量空模块。
+stm32-vibe/
+├── src/
+│   ├── extension.ts
+│   ├── core/                 # RPC、事件、任务、状态、错误、日志
+│   ├── config/               # 插件配置与 SecretStorage（无模型 Provider）
+│   ├── project/              # 工程生成、模板、迁移、芯片数据库
+│   ├── toolchain/            # GCC/CMake/OpenOCD 检测、构建、Problem Matcher
+│   ├── hardware/             # SerialBackend、Flash、设备识别、HardwareProxy
+│   ├── context/              # 工程上下文、裁剪、脱敏、证据结构化
+│   ├── diagnostics/          # 诊断模型、错误分类、导出包
+│   ├── mcp/                  # MCP Server、ToolRegistry、Schema、授权
+│   ├── debug/                # Cortex-Debug 集成、HardFault、内存分析
+│   ├── cubemx/               # Pin/AF、ClockTree、冲突检查、代码生成
+│   ├── rtos/                 # Trace 采集、解码、时间轴数据
+│   ├── datasheet/            # PDF、章节/表格、寄存器 JSON、驱动生成
+│   ├── security/             # Patch、权限、路径边界、原子写入
+│   └── webview/              # Webview Provider、消息路由、CSP
+├── webview-ui/
+│   └── src/{components,panels,terminals,charts,App.tsx}
+├── mcp-server/               # 独立 MCP 进程/启动入口（按 M0 验证确定）
+├── templates/
+│   ├── stm32-hal/
+│   ├── stm32-ll/
+│   ├── stm32-baremetal/
+│   └── stm32-freertos/
+├── sidecar/                  # 预留；第一版不强制启用
+├── test/{unit,integration,extension,fixtures,hardware}
+├── reference/                # 仅存引用说明/稀疏检出仓库，不打包发布
+├── docs/{ARCHITECTURE,ADR,SECURITY,MCP,PRIVACY,CONTRIBUTING}
+├── .github/workflows/
+├── package.json
+├── tsconfig.json
+├── vitest.config.ts
+├── .vscodeignore
+├── README.md
+├── LICENSE
+└── NOTICE
+重要：删除旧结构中的 ProviderRegistry、XingProvider、OpenAIProvider、OllamaProvider、AnthropicProvider、模型市场、模型切换和 Token 计费模块。若以后增加可选模型 API 适配器，应通过新的 ADR 决定，不得提前在目录中预留一整套 Provider 管理系统。
+6. 开发里程碑与验收标准
+阶段
+目标与范围
+必须交付/验收
+M0 架构与技术验证
+确认 VS Code 扩展骨架、MCP 客户端连接方式、串口、GCC、OpenOCD、调试器和许可证。
+ADR；可运行最小插件；独立 MCP PoC；串口读写 PoC；实际编译/烧录 PoC；技术风险清单。
+M1 基础可运行版本
+模块 01/02/03/09 基础/10/11/13。先支持一个目标芯片与一套已验证工具链。
+创建工程、实际编译、识别设备、用户确认后烧录、回读校验、串口收发；测试与 VSIX 检查通过。
+M2 MCP 与诊断核心
+模块 04/08/14/15。由外部 AI 客户端调用工具，Context Engine 提供结构化证据。
+至少一个目标 MCP 客户端连接成功；只读工具与 build 工具工作；诊断证据可追溯；PDF 到驱动流水线有编译验证；模板迁移可预览。
+M3 专业嵌入式能力
+模块 05/06/07/12/16。逐型号、逐调试器和逐采集通道验证。
+引脚/时钟配置、Cortex-Debug 集成、HardFault 解析、RTOS 数据采集、主题/国际化和 Remote 边界测试。
+M4 自动开发闭环
+外部 Agent 基于 MCP 完成需求分析、多文件改动、Diff、构建、诊断、修复和测试。
+所有文件变更可审查；构建/测试结果真实；烧录必须再次单独确认；有完整审计记录。
+6.1 每个里程碑的硬性门槛
+单元测试、集成测试、错误场景测试均有结果。
+记录实际执行命令、工具版本、目标芯片、开发板/调试器信息和日志证据。
+明确区分 Mock、仿真、CI 和真实硬件测试。
+输出已完成、未完成、已知风险、复现步骤和下一阶段阻塞项。
+不得仅凭代码已生成、界面可点击或测试桩通过就宣称模块完成。
+6.2 第一块板的验证策略
+建议先以 STM32F103C8T6 作为首个验证目标（若用户手头实际开发板不同，以实际板卡为准）。先完成单一芯片、单一调试器、单一烧录路径的闭环，再扩展系列。芯片型号、Flash/RAM 容量、启动地址和板卡时钟必须以具体料号和硬件实物核对，不能仅凭系列名推断。
+7. 开源参考项目与复用策略
+参考项目
+重点参考
+使用原则
+liutaigang/vscode-webview-extension-example
+Extension 与 Webview 双向通信
+只借鉴最小通信结构，不照搬无关 UI。
+cline/cline
+工具调用、权限、Agent 工程组织
+只稀疏检出必要目录；不把 Cline 当作插件依赖。
+bmd-studio/stm32-for-vscode
+STM32 工具链和 VS Code 集成
+先审许可证和维护状态，再决定复用/参考。
+MaJerle/stm32-cube-cmake-vscode
+CMake 工程模板、链接脚本、启动文件
+重点复核模板与目标芯片适配，不盲目复制。
+platformio/platformio-vscode-ide
+构建/烧录工作流
+仓库较大，避免全量克隆和无必要复制。
+Rance-OwO/Serial-Agent
+串口与 Agent/MCP 思路
+仅作为架构参考，重新设计权限与工具契约。
+Marus/cortex-debug
+Cortex-M 调试
+优先通过扩展依赖集成，不重写调试器。
+klonyyy/MCUViewer
+实时数据采集与可视化
+验证采集协议、吞吐与时序开销。
+stm32-rs / stm32-metapac
+芯片元数据
+作为数据源之一，逐型号校验覆盖范围和授权。
+7.1 稀疏检出策略
+git clone --depth 1 --filter=blob:none --sparse <repo-url> reference/<repo-name>
+cd reference/<repo-name>
+git sparse-checkout set <经过检查后确认的目录>
+必须先检查仓库当前目录树，再设置 sparse-checkout 路径；不要假设不同仓库有相同目录结构。每次引入代码前检查 LICENSE、NOTICE、依赖许可证、版权声明和修改义务。
+8. 安全、隐私与可靠性要求
+风险面
+强制规则
+MCP 服务
+默认仅本机可访问；优先 stdio 或受控本地传输；拒绝未授权远程访问；工具参数使用 JSON Schema 校验。
+权限
+只读、构建、文件修改、串口写入、烧录、调试控制分级；高风险操作必须明确授权。
+文件修改
+先展示 Diff；确认后备份并原子写入；限制在工作区；失败可回滚。
+命令执行
+不提供任意 Shell 工具；构建只能调用受控任务/白名单工具和参数；不拼接未经校验的命令字符串。
+烧录
+校验目标芯片、地址区间、镜像大小、校验和；烧录前确认；避免误擦除 Bootloader/配置区。
+密钥
+只将插件自己需要的凭据放入 SecretStorage；不得写入 settings.json、工作区文件、Webview 或日志。
+日志与诊断包
+自动脱敏 Token、密码、私钥、个人路径等；导出前显示包含内容并让用户确认。
+本地模式
+若提供 Local Only，必须从网络层拦截云请求，而不是仅隐藏 UI 控件；明确哪些本地工具仍会访问网络。
+远程开发
+区分 Workspace Host 与 Local Machine；硬件代理必须有身份验证、授权和连接状态提示。
+8.1 错误模型
+统一错误结构至少包含 code、message、operation、retryable、details 和 correlationId。错误信息应能区分工具未安装、权限不足、设备未连接、设备型号不匹配、超时、用户取消、参数非法和底层工具失败。
+8.2 可观测性
+建立 Serial、Build、Flash、MCP、Debug 等 OutputChannel；避免把模型 Token 统计作为第一版目标。
+记录工具调用开始/结束、参数摘要、结果状态、耗时、取消原因和授权结果；敏感参数必须脱敏。
+诊断包至少包含插件版本、平台、工具链版本、端口列表（可脱敏）、最近日志和错误摘要。
+诊断包导出前提供预览；不得默认包含源码、完整串口数据或密钥。
+9. Claude Code 分阶段执行方法
+不要一次性把全部 16 个模块交给 Claude Code 生成。采用“先调查 → 提 ADR → 用户确认 → 小步实现 → 测试 → 复盘”的循环。每次任务只允许修改一个明确范围，完成后停止并报告。
+顺序
+任务
+产物
+00
+仓库检查与 ADR
+技术风险、架构图、依赖/许可证清单、MCP 连接 PoC 计划
+01
+插件底座与 RPC
+最小可运行 VS Code 插件、Webview、Envelope RPC 测试
+02
+配置与安全基座
+配置 schema、SecretStorage 封装、路径限制、授权模型
+03
+工具链检测
+异步检测器、缓存、Problems 集成
+04
+工程模板
+首个芯片/框架模板、真实 GCC 构建报告
+05
+串口与烧录
+串口真实收发、烧录确认流程、真实板卡验证
+06
+日志与诊断包
+OutputChannel、脱敏规则、诊断包导出
+07
+MCP Bridge
+MCP Server、Tool Registry、只读工具与 build 工具
+08
+Context Engine 与 AI 诊断
+结构化工程/日志上下文，交由外部 AI 分析
+09
+Diff 与自动修复安全闭环
+补丁预览、确认、备份、应用、编译验证、回滚
+10
+数据手册驱动生成
+PDF 解析、寄存器 JSON、页码引用、编译验证
+11
+Mini-CubeMX
+首批芯片 Pin/AF/Clock 配置与代码生成
+12
+调试与 HardFault
+Cortex-Debug 集成、异常栈帧解析
+13
+RTOS 可视化
+Trace 数据协议、采集、时间轴
+14
+模板迁移/国际化/Remote
+迁移、主题、多环境支持
+15
+全量测试与发布
+三平台 CI、VSIX 检查、Marketplace/Open VSX 发布
+16
+Agent 自动开发闭环
+多文件生成、构建、诊断、修复、测试，烧录另行确认
+9.1 每个任务完成后的固定复核 Prompt
+请暂停新增功能，不要继续扩展范围。针对刚完成的任务执行一次工程审查：
+ 
+1. 检查本次修改的全部源码和模块边界。
+2. 检查是否违反 STM32-VIBE 2.0 架构决策：不开发模型 Provider/模型管理中心，MCP 为外部 AI 主接口。
+3. 运行相关单元测试、集成测试、类型检查和 lint。
+4. 检查异常路径：超时、取消、设备断连、权限拒绝、非法参数、重复调用。
+5. 检查安全：路径越界、命令注入、密钥泄漏、未经确认的文件写入/烧录。
+6. 检查是否破坏已有模块，并运行回归测试。
+7. 更新文档、测试报告和变更记录。
+8. 明确区分 Mock 结果与真实硬件结果。
+9. 列出未完成事项、已知问题和复现步骤。
+ 
+没有实际证据的功能标记为“未验证”，不得标记为完成。
+完成后停止，等待我确认下一项任务。
+10. 可直接使用的总控 Prompt
+建议先把下面这段发给 Claude Code。它的任务不是立即写完整插件，而是先审查项目目录、完成 ADR 和技术验证计划。
+# STM32-VIBE 2.0 — 总控开发指令
+ 
+你是 STM32-VIBE 2.0 项目的资深 VS Code Extension、STM32、嵌入式工具链和 MCP 工程师。
+ 
+## 一、项目目标
+开发一个 VS Code 内的 STM32 嵌入式开发平台，覆盖工程创建、工具链检测、编译、烧录、串口、调试、芯片配置、数据手册驱动生成和自动化验证。
+ 
+## 二、不可违反的架构决策
+1. 不开发 AI 模型管理中心。
+2. 不实现 ProviderRegistry、XingProvider、OpenAIProvider、OllamaProvider、AnthropicProvider、模型市场、模型切换、账号管理或模型路由。
+3. 外部 AI 客户端（Claude Code、Cursor、OpenCode 等）通过 MCP 调用 STM32-VIBE 工具；模型选择由 CCSwitch 或客户端自身负责。
+4. 第一版以 MCP 为主要 AI 接口，不开发内置模型 API 代理/聊天系统。未来若确有需要，必须先提交 ADR。
+5. MCP、VS Code UI 必须调用同一套领域服务，不允许实现两套硬件逻辑。
+6. 不提供任意 Shell 执行工具；高风险硬件操作必须授权。
+7. 文件修改必须 Diff 预览、用户确认、备份/原子写入。
+8. Mock 测试不得冒充真实硬件验收。
+ 
+## 三、执行流程
+阶段 0：检查当前目录、Git 状态、已有代码和依赖，不要覆盖现有工作。
+阶段 1：检查参考项目的当前目录树、许可证和可复用范围；大型仓库使用浅克隆和 sparse checkout。
+阶段 2：输出 ADR，明确 MCP Server 部署/传输方案、领域服务边界、串口后端、首个芯片支持范围。
+阶段 3：输出目录结构、模块依赖图、数据流、安全威胁清单、M0 验证步骤。
+阶段 4：等待用户确认 ADR；确认前不要批量创建模块或开始大规模编码。
+阶段 5：按 M0→M1→M2→M3→M4 顺序实现，每次只做一个可验收任务。
+ 
+## 四、首版建议范围
+优先完成一个实际 STM32 目标：创建工程、检测 GCC/CMake/OpenOCD、编译、识别芯片、确认烧录、回读校验、串口收发。
+MCP 第一批工具：get_workspace_info、get_device_info、get_build_logs、build_project、serial_read、get_diagnostics。
+serial_write、flash_firmware、debug_control 作为有副作用工具，默认需要逐次授权。
+ 
+## 五、技术约束
+- VS Code Extension API + TypeScript；React Webview；严格 CSP；本地静态资源。
+- Envelope RPC：protocolVersion/id/kind/method/payload/err，支持超时、取消、背压。
+- 工具检测异步并缓存；构建通过 TaskProvider/Problem Matcher。
+- xterm.js 终端；SerialBackend 抽象；Node SerialPort 先做 PoC，Sidecar 暂不强制。
+- 集成 Cortex-Debug，不重写调试器。
+- tree-sitter-c 用于 C 结构解析；PDF 按章节/表格切分；寄存器信息保留页码来源。
+- Vitest 测普通逻辑；@vscode/test-electron + Mocha 测 VS Code API；pytest/Ruff 测 Python。
+- .vscodeignore 以实际 VSIX 内容为准，不得误删运行必需文件。
+ 
+## 六、每次交付格式
+A. 本次目标与范围
+B. 修改/新增文件清单
+C. 架构与接口说明
+D. 执行过的命令
+E. 测试结果（区分 Mock/真实硬件）
+F. 安全检查结果
+G. 未完成事项与风险
+H. 下一步建议
+ 
+现在先执行阶段 0–3，只输出调查结果、ADR 和 M0 验证计划。不要开始批量编码。
+11. 后续扩展路线
+编号
+扩展方向
+功能边界
+17
+AI 示波器
+ADC 波形采集、频率/噪声/瞬态分析；明确采样率和硬件前端限制。
+18
+通信协议分析仪
+UART/SPI/I2C 解码；依赖采集硬件与时间戳精度。
+19
+AI 电路分析
+原理图识别、器件/网络关系提取、故障辅助分析；不能替代电气安全验证。
+20
+自动化 HIL 测试
+开发板自动上电、测试序列、结果采集和回归。
+21
+性能分析器
+CPU、RAM、Flash、运行时间、栈水位和性能回归。
+22
+芯片与驱动知识库
+本地知识库、已验证驱动、数据手册索引与版本追踪。
+23
+AI 自主开发 Agent
+外部 Agent 通过 MCP 编排需求分析、修改、构建、诊断和测试。
+扩展模块必须复用前 16 个模块的统一服务、MCP、安全、日志和测试基础设施，不另建平行架构。
+12. 开工前默认配置与待确认事项
+项目
+建议默认值
+说明
+首个目标芯片
+STM32F103C8T6
+仅作为首个验证目标；若实际开发板不同，按实物调整。
+串口后端
+Node.js SerialPort
+先验证；通过 SerialBackend 抽象保留 Sidecar 迁移空间。
+AI 使用方式
+MCP 为主，外部 AI 客户端负责模型
+不内置 Xing AI，不开发模型 Provider 管理。
+第一阶段目标
+单板完成创建/编译/烧录/串口
+把真实硬件闭环作为 M1 交付。
+MCP 部署
+M0 验证 stdio 与本地服务方案后定案
+需验证 Claude Code/Cursor/OpenCode 的连接与生命周期。
+最终结论
+STM32-VIBE 的差异化不在于再做一个 AI 模型入口，而在于把 STM32 工程、工具链、芯片元数据、串口、烧录、调试和可靠验证封装成一套安全、可组合、可被不同 AI 客户端调用的专业能力。
+第一版的正确路线是：先让一块真实开发板稳定完成创建工程、编译、烧录、回读和串口通信；再把这些能力通过 MCP 暴露给外部 AI；最后逐步增加数据手册驱动、Mini-CubeMX、调试、RTOS 和 Agent 自动开发闭环。
+这份计划是工程路线图，不代表所有功能已经实现或所有列出的芯片/参考项目均已验证。每项能力必须按验收标准逐项证明。

@@ -1,0 +1,9 @@
+node_modules
+.venv
+.swarm
+build
+dist
+tmprepro
+.idea
+*.vsix
+*.log

@@ -1,0 +1,355 @@
+/**
+ * 工程生成器（模块 04，总计划 §4.2 模板分层）。
+ * 分层：CMSIS/启动文件/链接脚本、HAL/LL、板级配置与用户代码。
+ * 本文件生成最小可编译骨架；HAL/LL 库源码以"源码需随 CubeMX 固件包带走"
+ * 为前提——生成器产出引用清单，不内置大体积库源码（避免维护漂移）。
+ */
+import * as fs from "node:fs";
+import * as path from "node:path";
+import { vibeError } from "../core/errors";
+import { assertPathAllowed } from "../security/pathBoundary";
+import { ProjectScaffold, TemplateId } from "./templates";
+
+export interface GeneratedFile {
+  relativePath: string;
+  content: string;
+  /** 是否由模板生成（迁移时不可覆盖已存在文件，除非用户确认）。 */
+  generated: boolean;
+}
+
+export interface GenerateResult {
+  projectName: string;
+  chip: string;
+  framework: "hal" | "ll";
+  files: GeneratedFile[];
+  correlationId: string;
+}
+
+/** 生成工程骨架（不写盘）；写盘由调用方安全应用（见 security/patch）。 */
+export function generateProject(scaffold: ProjectScaffold): GenerateResult {
+  validateScaffold(scaffold);
+  const files = buildFiles(scaffold);
+  return {
+    projectName: scaffold.projectName,
+    chip: scaffold.chip,
+    framework: scaffold.framework,
+    files,
+    correlationId: `gen-${Date.now().toString(36)}`,
+  };
+}
+
+/** 生成并把文件写盘（经路径边界校验）。 */
+export async function generateProjectToDisk(
+  workspaceRoot: string,
+  scaffold: ProjectScaffold,
+): Promise<GenerateResult> {
+  const result = generateProject(scaffold);
+  const resolved = path.resolve(workspaceRoot, scaffold.outDir);
+  for (const f of result.files) {
+    await assertPathAllowed(workspaceRoot, path.join(resolved, f.relativePath));
+    const target = path.join(resolved, f.relativePath);
+    await fs.promises.mkdir(path.dirname(target), { recursive: true });
+    await fs.promises.writeFile(target, f.content, "utf8");
+  }
+  return result;
+}
+
+function validateScaffold(s: ProjectScaffold): void {
+  if (!/^[A-Za-z0-9_-]+$/.test(s.projectName)) {
+    throw vibeError(
+      "INVALID_ARGUMENT",
+      `Invalid project name '${s.projectName}' (alphanumeric, '-', '_' only)`,
+      "project.validate",
+    );
+  }
+  if (!["hal", "ll"].includes(s.framework)) {
+    throw vibeError(
+      "INVALID_ARGUMENT",
+      `Unknown framework '${s.framework}'; must be 'hal' or 'll'`,
+      "project.validate",
+    );
+  }
+  if (s.chip !== "STM32F103C8T6") {
+    throw vibeError(
+      "INVALID_ARGUMENT",
+      `Chip '${s.chip}' is not in the verified first-chip scope (STM32F103C8T6 only in M1)`,
+      "project.validate",
+      { chip: s.chip },
+    );
+  }
+}
+
+/* ---------- 文件内容 ---------- */
+
+function buildFiles(s: ProjectScaffold): GeneratedFile[] {
+  return [
+    {
+      relativePath: "CMakeLists.txt",
+      content: cmakeLists(s),
+      generated: true,
+    },
+    {
+      relativePath: "CMakePresets.json",
+      content: presets(),
+      generated: true,
+    },
+    {
+      relativePath: `cmake/gcc-arm-none-eabi.cmake`,
+      content: toolchainFile(),
+      generated: true,
+    },
+    {
+      relativePath: "src/main.c",
+      content: mainC(s),
+      generated: true,
+    },
+    {
+      relativePath: "README.md",
+      content: readme(s),
+      generated: true,
+    },
+    {
+      relativePath: ".gitignore",
+      content: ["build/", "*.elf", "*.bin", "*.hex", ".cache/"].join("\n"),
+      generated: true,
+    },
+    {
+      // cortex-debug 启动配置（借鉴 bmd-studio/cortex-debug 模式：生成的工程开箱即用调试）
+      relativePath: ".vscode/launch.json",
+      content: launchJson(s),
+      generated: true,
+    },
+    {
+      relativePath: `ld/${s.chip.toLowerCase()}.ld`,
+      content: linkerScript(s),
+      generated: true,
+    },
+  ];
+}
+
+/** cortex-debug 启动配置（servertype=openocd；用户装 cortex-debug 扩展后即用）。 */
+function launchJson(s: ProjectScaffold): string {
+  return JSON.stringify(
+    {
+      version: "0.2.0",
+      configurations: [
+        {
+          name: `STM32 Debug (${s.chip})`,
+          type: "cortex-debug",
+          request: "launch",
+          servertype: "openocd",
+          cmsisPack: { device: `${s.chip.split("STM32")[1] ?? "F103C8T6"}` },
+          executable: "\${workspaceFolder}/build/\${workspaceFolderBasename}.elf",
+          configFiles: ["interface/cmsis-dap.cfg", "target/stm32f1x.cfg"],
+          symbolFiles: ["\${workspaceFolder}/build/\${workspaceFolderBasename}.elf"],
+        },
+      ],
+    },
+    null,
+    2,
+  );
+}
+
+/**
+ * 链接脚本（区域来自 STM32F103Cx 数据手册：Flash 64KB @0x08000000、RAM 20KB @0x20000000）。
+ * 属标准区域定义，非寄存器级编造数据。
+ */
+function linkerScript(s: ProjectScaffold): string {
+  return `/* ${s.chip} linker script — STM32-VIBE generated */
+MEMORY
+{
+  FLASH (rx)      : ORIGIN = 0x08000000, LENGTH = 64K
+  RAM (rwx)       : ORIGIN = 0x20000000, LENGTH = 20K
+}
+
+ENTRY(Reset_Handler)
+
+SECTIONS
+{
+  .text :
+  {
+    . = ALIGN(4);
+    KEEP(*(.isr_vector))
+    *(.text*)
+    *(.rodata*)
+    . = ALIGN(4);
+    _etext = .;
+  } >FLASH
+
+  .data :
+  {
+    . = ALIGN(4);
+    _sdata = .;
+    *(.data*)
+    . = ALIGN(4);
+    _edata = .;
+  } >RAM AT >FLASH
+
+  .bss :
+  {
+    . = ALIGN(4);
+    _sbss = .;
+    *(.bss*)
+    *(COMMON)
+    . = ALIGN(4);
+    _ebss = .;
+  } >RAM
+
+  _estack = ORIGIN(RAM) + LENGTH(RAM);
+  _sstack = _estack - 0x400;
+  .stack (NOLOAD) :
+  {
+    *(.stack*)
+  } >RAM
+}
+`;
+}
+
+function cmakeLists(s: ProjectScaffold): string {
+  return `cmake_minimum_required(VERSION 3.22)
+project(${s.projectName} C CXX ASM)
+
+enable_language(C CXX ASM)
+set(CMAKE_C_STANDARD 11)
+set(CMAKE_C_STANDARD_REQUIRED ON)
+
+# MCU: ${s.chip}
+set(MCU_FLAGS "-mcpu=cortex-m3 -mfloat-abi=soft -ffunction-sections -fdata-sections -fno-common -fmessage-length=0")
+set(LINKER_SCRIPT "\${CMAKE_SOURCE_DIR}/ld/${s.chip.toLowerCase()}.ld")
+
+# 工具链前缀
+set(CROSS_COMPILE arm-none-eabi-)
+
+# 源码
+set(SOURCES
+  src/main.c
+)
+
+# 启动文件与 CMSIS：由用户提供（STM32CubeF1 固件包）或模板占位
+# HAL 库：${s.framework === "hal" ? "CubeMX 生成或 CubeMX 导出 + CMake 适配" : "无需 HAL，使用 LL 寄存器直写"}
+
+add_executable(${s.projectName} \${SOURCES})
+target_compile_options(${s.projectName} PRIVATE \${MCU_FLAGS})
+target_link_options(${s.projectName} PRIVATE -T"\${LINKER_SCRIPT}" -Wl,--gc-sections -Wl,--mapfile=\${CMAKE_BINARY_DIR}/\${PROJECT_NAME}.map)
+set_target_properties(${s.projectName} PROPERTIES SUFFIX ".elf")
+
+# 依赖映射（compile_commands.json 供 IntelliSense）
+set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
+`;
+}
+
+function presets(): string {
+  return JSON.stringify(
+    {
+      version: 3,
+      configurePresets: [
+        {
+          name: "default",
+          hidden: true,
+          generator: "Ninja",
+          binaryDir: "${sourceDir}/build/${presetName}",
+          toolchainFile: "${sourceDir}/cmake/gcc-arm-none-eabi.cmake",
+          cacheVariables: { CMAKE_EXPORT_COMPILE_COMMANDS: "ON" },
+        },
+        {
+          name: "Debug",
+          inherits: "default",
+          cacheVariables: { CMAKE_BUILD_TYPE: "Debug" },
+        },
+        {
+          name: "Release",
+          inherits: "default",
+          cacheVariables: { CMAKE_BUILD_TYPE: "Release" },
+        },
+      ],
+      buildPresets: [
+        { name: "Debug", configurePreset: "Debug" },
+        { name: "Release", configurePreset: "Release" },
+      ],
+    },
+    null,
+    2,
+  );
+}
+
+function toolchainFile(): string {
+  return `# STM32-VIBE generated cross toolchain file (gcc-arm-none-eabi)
+set(CMAKE_SYSTEM_NAME Generic)
+set(CMAKE_SYSTEM_PROCESSOR arm)
+set(CMAKE_C_COMPILER arm-none-eabi-gcc)
+set(CMAKE_CXX_COMPILER arm-none-eabi-g++)
+set(CMAKE_ASM_COMPILER arm-none-eabi-as)
+set(CMAKE_AR arm-none-eabi-ar)
+set(CMAKE_RANLIB arm-none-eabi-ranlib)
+set(CMAKE_TRY_COMPILE_TARGET_TYPE STATIC_LIBRARY)
+`;
+}
+
+function mainC(s: ProjectScaffold): string {
+  if (s.framework === "hal") {
+    return `/**
+ * ${s.projectName} — ${s.chip} HAL 模板入口。
+ * 需要 CubeMX 或 CubeF1 固件包提供 stm32f1xx_hal_conf.h 与 HAL 库源码。
+ * Generated by STM32-VIBE (template stm32-hal@1.0.0)
+ */
+#include "stm32f1xx_hal.h"
+
+int main(void)
+{
+    HAL_Init();
+    SystemClock_Config();
+    MX_GPIO_Init();
+
+    while (1) {
+        HAL_GPIO_TogglePin(GPIOC, GPIO_PIN_13);
+        HAL_Delay(500);
+    }
+}
+`;
+  }
+  return `/**
+ * ${s.projectName} — ${s.chip} LL/bare-metal 模板入口。
+ * Generated by STM32-VIBE (template stm32-ll@1.0.0)
+ */
+#include <stm32f1xx.h>
+
+int main(void)
+{
+    /* 默认系统时钟 72MHz（GPIO 翻转示例） */
+    RCC->APB2ENR |= RCC_APB2ENR_IOPCEN;
+
+    GPIOC->BSRR = GPIO_BSRR_BS13;        /* PC13 ON (LED ON) */
+    for (volatile int i = 0; i < 800000; i++) { }
+    GPIOC->BSRR = GPIO_BSRR_BR13;        /* PC13 OFF (LED OFF) */
+    for (volatile int i = 0; i < 800000; i++) { }
+
+    return 0;
+}
+`;
+}
+
+function readme(s: ProjectScaffold): string {
+  return `# ${s.projectName}
+
+- Chip: ${s.chip}
+- Framework: ${s.framework === "hal" ? "HAL (CubeMX / CubeF1 required)" : "LL/bare-metal"}
+- Generated by STM32-VIBE (templateId: stm32-${s.framework}@1.0.0)
+
+## Build
+
+\`\`\`bash
+cmake --preset Debug
+cmake --build --preset Debug
+\`\`\`
+
+## Notes
+
+- 模板分层：CMSIS/启动文件/链接脚本（用户从 CubeF1 提供）+ 板级配置。本次生成骨架不含 HAL/LL 库源码，需从 CubeMX 或 CubeF1 导出补齐，模板已给出引用说明。
+- \`arm-none-eabi-gcc\`、\`cmake\`、\`ninja\` 必须在 PATH 上（STM32-VIBE 工具链检测命令会校验）。
+- 链接脚本 \`ld/${s.chip.toLowerCase()}.ld\` 需从 CubeMX 生成或 CubeF1 包提供（模板不内置，避免许可证与版本漂移）。
+`;
+}
+
+export function templateIdOf(s: ProjectScaffold): TemplateId {
+  return s.framework === "hal" ? "stm32-hal" : "stm32-ll";
+}

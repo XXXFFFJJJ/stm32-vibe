@@ -1,0 +1,29 @@
+STM32-VIBE — Third-Party Notices
+
+This distribution bundles or depends on the following third-party components.
+
+Runtime & build dependencies (all MIT / Apache-2.0 / 0BSD-compatible):
+- React, react-dom (MIT) — webview UI framework
+- TypeScript (Apache-2.0) — compiler
+- Vitest (MIT) — unit test runner
+- @vscode/vsce (MIT) — VSIX packaging tooling
+- esbuild (MIT, via npm) — webview bundling
+- serialport (MIT, ^13.0.0) — real serial port backend (lazily loaded, falls back to Mock on Electron ABI mismatch)
+- @types/node, @types/react, @types/react-dom, @types/vscode (MIT) — type definitions
+
+VS Code Extension API is governed by its own license
+(https://github.com/microsoft/vscode/blob/main/LICENSE.txt, MIT-style).
+
+Architecture references (code NOT copied; license reviewed during feasibility):
+- liutaigang/vscode-webview-extension-example (MIT) — RPC communication structure
+- MaJerle/stm32-cube-cmake-vscode (MIT) — CMake template conventions
+- Marus/cortex-debug (MIT) — debug integration patterns
+- Rance-OwO/Serial-Agent (MIT) — dual-process MCP bridge reference
+- bmd-studio/stm32-for-vscode (MIT) — toolchain integration patterns
+- platformio/platformio-vscode-ide (Apache-2.0) — build/flash workflow reference
+- stm32-rs/stm32-metapac (0BSD) — chip metadata source candidate
+- klonyyy/MCUViewer (GPL-3.0) — architecture reference ONLY; no code introduced (license incompatible)
+
+No GPL or other copyleft-licensed code is bundled or linked by this extension.
+If a future dependency requires GPL, it will be evaluated under a separate
+ADR per the security policy (SECURITY/threat-model.md, T10).
